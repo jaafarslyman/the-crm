@@ -20,7 +20,7 @@ type CampaignRow = {
   processed: number;
   failed: number;
   created_at: string;
-  group: { name: string } | null;
+  group_id: string | null;
 };
 
 export default async function CampaignsPageRoute() {
@@ -34,9 +34,10 @@ export default async function CampaignsPageRoute() {
   const [campaignResult, columnResult] = await Promise.all([
     supabase
       .from("filtration_campaigns")
-      .select(
-        "id, name, status, total, processed, failed, created_at, group:lead_groups(name)",
-      )
+      // Two foreign keys point at lead_groups (group_id, saved_group_id), which
+      // makes an embedded `lead_groups(...)` ambiguous, so the ids are resolved
+      // against the group list loaded below instead.
+      .select("id, name, status, total, processed, failed, created_at, group_id")
       .order("created_at", { ascending: false }),
     supabase
       .from("lead_columns")
@@ -54,6 +55,8 @@ export default async function CampaignsPageRoute() {
     groupsError = caught instanceof Error ? caught.message : null;
   }
 
+  const groupNames = new Map(groups.map((group) => [group.id, group.name]));
+
   const campaigns: CampaignSummary[] = (
     (campaignResult.data ?? []) as unknown as CampaignRow[]
   ).map((row) => ({
@@ -64,7 +67,7 @@ export default async function CampaignsPageRoute() {
     processed: row.processed,
     failed: row.failed,
     created_at: row.created_at,
-    group_name: row.group?.name ?? null,
+    group_name: row.group_id ? (groupNames.get(row.group_id) ?? null) : null,
   }));
 
   return (
