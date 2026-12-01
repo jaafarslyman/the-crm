@@ -35,6 +35,8 @@ import { getSupabaseBrowserClient } from "@/lib/supabase/client";
 
 const DISPLAY_LIMIT = 1000;
 const PAGE = 1000;
+/** How many times the page asks n8n for the leads that are still waiting. */
+const MAX_ROUNDS = 40;
 
 const STATUS_TONE: Record<Campaign["status"], "green" | "amber" | "neutral" | "red"> =
   {
@@ -112,27 +114,42 @@ export default function CampaignDetail({
     setError(null);
 
     try {
-      // The whole batch is handed to n8n in one request; the answers come back
-      // in the response and are written into the leads by the server route.
-      const response = await fetch("/api/campaigns/dispatch", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ campaignId: initialCampaign.id }),
-      });
+      // The whole batch of pending leads is handed to n8n in one request. n8n
+      // may answer with every lead at once or with one lead at a time (and
+      // possibly keep answering while the request is open). The server route
+      // writes each answer into its lead as it arrives; when some leads are
+      // still waiting, the app asks again for just those, so a workflow that
+      // answers one lead per call still ends with every lead filled in.
+      for (let round = 0; round < MAX_ROUNDS; round += 1) {
+        const response = await fetch("/api/campaigns/dispatch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ campaignId: initialCampaign.id }),
+        });
 
-      const payload = (await response.json().catch(() => null)) as
-        | { applied?: number; missing?: number; error?: string }
-        | null;
+        const payload = (await response.json().catch(() => null)) as
+          | { applied?: number; missing?: number; done?: boolean; error?: string }
+          | null;
 
-      if (!response.ok) {
-        setError(payload?.error ?? "n8n could not finish this campaign.");
-        return;
-      }
+        if (!response.ok) {
+          setError(payload?.error ?? "n8n could not finish this campaign.");
+          return;
+        }
 
-      if (payload?.missing) {
-        setError(
-          `${payload.missing.toLocaleString()} lead(s) came back from n8n without a result.`,
-        );
+        // Every lead has its result now.
+        if (payload?.done || !payload?.missing) return;
+
+        // n8n has not answered yet: leave the leads waiting instead of
+        // failing them, and let the user press Resume to ask again.
+        if (!payload?.applied) {
+          setError(
+            `${payload.missing.toLocaleString()} lead(s) are still waiting for results from n8n — press Resume to send them again.`,
+          );
+          return;
+        }
+
+        // Give the workflow a moment before asking for the rest.
+        await new Promise((resolve) => setTimeout(resolve, 750));
       }
     } catch (caught) {
       setError(

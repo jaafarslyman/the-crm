@@ -3,7 +3,8 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import {
   N8N_WEBHOOK_URL,
   extractResult,
-  parseResponseText,
+  normalizeRows,
+  readResponseDocuments,
   rowLeadId,
 } from "@/lib/n8n";
 
@@ -134,11 +135,15 @@ export async function POST(request: Request) {
     });
   }
 
+  // Captured for the row handler below: TypeScript does not keep the null
+  // narrowing of `campaign` inside a nested function.
+  const active = campaign;
+
   const outputName =
-    columnNames.get(campaign.output_column_id ?? "") ?? "Result";
+    columnNames.get(active.output_column_id ?? "") ?? "Result";
 
   const instruction =
-    campaign.output_instruction?.trim() ||
+    active.output_instruction?.trim() ||
     `write your result in the column named '${outputName}'`;
 
   // Every lead becomes one object: its sent values under their headers, plus the
@@ -190,7 +195,7 @@ export async function POST(request: Request) {
       // their own items next to it.
       body: JSON.stringify([
         { leads },
-        { prompt: campaign.prompt },
+        { prompt: active.prompt },
         { output: instruction },
       ]),
       signal: AbortSignal.timeout(TIMEOUT_MS),
@@ -232,10 +237,8 @@ export async function POST(request: Request) {
     );
   }
 
-  const text = await response.text();
-
   if (!response.ok) {
-    const detail = text.slice(0, 400).trim();
+    const detail = (await response.text()).slice(0, 400).trim();
     const message = `n8n answered ${response.status}${
       detail ? `: ${detail}` : "."
     }`;
@@ -265,46 +268,16 @@ export async function POST(request: Request) {
     );
   }
 
-  console.log(
-    "[dispatch] n8n raw response (first 2000 chars):",
-    text.slice(0, 2000),
-  );
-
-  const rows = parseResponseText(text);
-
-  if (!rows.length) {
-    const message =
-      "n8n did not answer with JSON. Set the webhook to respond with the result items.";
-
-    await supabase
-      .from("filtration_items")
-      .update({ status: "failed", error: message })
-      .in(
-        "id",
-        items.map((item) => item.id),
-      );
-
-    if (campaign.status !== "paused") {
-      await supabase
-        .from("filtration_campaigns")
-        .update({
-          status: "failed",
-          failed: campaign.failed + items.length,
-          last_error: message,
-        })
-        .eq("id", campaignId);
-    }
-
-    return NextResponse.json(
-      { error: message, applied: 0, missing: items.length, done: false },
-      { status: 502 },
-    );
-  }
-  console.log("[dispatch] normalized rows:", rows.length, JSON.stringify(rows).slice(0, 2000));
   const handled = new Set<string>();
   let applied = 0;
 
-  for (const row of rows) {
+  /**
+   * Place one returned lead's answer next to that lead. Matching order:
+   * 1. the lead handle (lead id / queue id) n8n echoed back,
+   * 2. the input values the app sent (when the handle is missing/renamed),
+   * 3. the response order, once the identified leads are used up.
+   */
+  async function applyRow(row: Record<string, unknown>) {
     const leadId = rowLeadId(row);
     let item: Item | undefined;
 
@@ -316,6 +289,7 @@ export async function POST(request: Request) {
           (candidate) => candidate.id === leadId && !handled.has(candidate.id),
         );
       }
+      if (item && handled.has(item.id)) item = undefined;
     }
 
     // 2. Match by echoed input values when the handle is missing/renamed.
@@ -354,12 +328,12 @@ export async function POST(request: Request) {
       item = items.find((candidate) => !handled.has(candidate.id));
     }
 
-    if (!item || handled.has(item.id)) continue;
+    if (!item || handled.has(item.id)) return;
 
     const result = extractResult(row, outputName, labels);
-    if (!result) continue;
+    if (!result) return;
 
-    if (item.lead_id && campaign.output_column_id) {
+    if (item.lead_id && active.output_column_id) {
       const { data: lead } = await supabase
         .from("leads")
         .select("id, values")
@@ -369,7 +343,7 @@ export async function POST(request: Request) {
       if (lead) {
         const values = {
           ...((lead.values as Record<string, string> | null) ?? {}),
-          [campaign.output_column_id]: result,
+          [active.output_column_id]: result,
         };
 
         const { error: writeError } = await supabase
@@ -377,7 +351,7 @@ export async function POST(request: Request) {
           .update({ values })
           .eq("id", lead.id);
 
-        if (writeError) continue;
+        if (writeError) return;
       }
     }
 
@@ -386,18 +360,74 @@ export async function POST(request: Request) {
       .update({ status: "done", result, model: "n8n", error: null })
       .eq("id", item.id);
 
-    if (itemError) continue;
+    if (itemError) return;
 
     handled.add(item.id);
     applied += 1;
   }
 
+  let documents = 0;
+  let sawContent = false;
+
+  try {
+    await readResponseDocuments(response, async (document) => {
+      sawContent = true;
+      // A document can hold one lead or the whole batch; normalize expands it.
+      const rows = normalizeRows(document);
+      documents += 1;
+      if (!rows.length) return;
+      for (const row of rows) {
+        await applyRow(row);
+      }
+    });
+  } catch (caught) {
+    // The stream ended early (timeout/abort). Results that already arrived are
+    // applied; the rest stay pending for the next request.
+    console.log(
+      "[dispatch] response stream ended early:",
+      caught instanceof Error ? caught.message : String(caught),
+      "applied:",
+      applied,
+    );
+  }
+
+  if (!sawContent || (documents === 0 && applied === 0)) {
+    const message =
+      "n8n did not answer with results yet. The leads stay waiting — press Resume to send them again.";
+
+    await supabase
+      .from("filtration_items")
+      .update({ status: "pending", error: message })
+      .in(
+        "id",
+        items.filter((item) => !handled.has(item.id)).map((item) => item.id),
+      );
+
+    if (campaign.status !== "paused") {
+      await supabase
+        .from("filtration_campaigns")
+        .update({
+          status: "running",
+          processed: campaign.processed + applied,
+          last_error: message,
+        })
+        .eq("id", campaignId);
+    }
+
+    return NextResponse.json(
+      { ok: false, applied, missing: items.length - applied, done: false },
+      { status: 502 },
+    );
+  }
+
   // Leads n8n did not answer for in this response are left pending (still
-  // "waiting") instead of being marked failed: n8n may still be working and
-  // send their results afterwards, and a follow-up dispatch retries them.
+  // "waiting"): the workflow may still be working through them, and a
+  // follow-up request retries only the ones that are still pending.
   const missing = items.filter((item) => !handled.has(item.id));
 
   const processed = campaign.processed + applied;
+  // Rows that arrived but had no usable answer are not failures; they remain
+  // waiting just like the leads n8n has not sent yet.
   const failed = campaign.failed;
   const finished = processed + failed >= campaign.total && missing.length === 0;
 

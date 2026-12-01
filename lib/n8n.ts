@@ -50,9 +50,9 @@ function looksLikeLeadArray(value: unknown): value is Row[] {
 }
 
 /**
- * Recursively collect the individual lead-result rows out of whatever shape n8n
- * sends back: a bare array, a single object, an array wrapped in a key, a
- * `{ leads: [...] }` wrapper, or n8n's `{ json: {...} }` item envelope.
+ * Collect the individual lead-result rows out of one JSON document n8n sent:
+ * a bare array of leads, a single lead object, an array wrapped in a key
+ * (`{ leads: [...] }`), or n8n's `{ json: {...} }` item envelope.
  * Both "one lead at a time" (single object) and "all leads at once" (array)
  * are handled, including the case where all leads sit inside a `leads` array.
  */
@@ -60,46 +60,45 @@ export function normalizeRows(payload: unknown): Row[] {
   const collected: Row[] = [];
 
   function collect(value: unknown, depth: number) {
-    if (depth > 6 || value == null) return;
+    if (depth > 8 || value == null) return;
 
     if (Array.isArray(value)) {
-      for (const entry of value) {
-        // An entry that carries a leads-like array is a wrapper, not a lead.
-        if (isRow(entry)) {
-          const flat = flatten(entry);
-          let expanded = false;
-          for (const key of LEAD_ARRAY_KEYS) {
-            if (looksLikeLeadArray(flat[key])) {
-              collect(flat[key], depth + 1);
-              expanded = true;
-              break;
-            }
-          }
-          if (!expanded) collected.push(flat);
-        } else if (Array.isArray(entry)) {
-          collect(entry, depth + 1);
-        } else if (entry != null) {
-          // Primitive or envelope-only: skip.
-        }
-      }
+      for (const entry of value) collect(entry, depth + 1);
       return;
     }
 
-    if (isRow(value)) {
-      const flat = flatten(value);
-      for (const key of LEAD_ARRAY_KEYS) {
-        if (looksLikeLeadArray(flat[key])) {
-          collect(flat[key], depth + 1);
-          return;
-        }
+    if (!isRow(value)) return;
+
+    const flat = flatten(value);
+    const keys = Object.keys(flat);
+    if (!keys.length) return;
+
+    // Does this row merely wrap the real list of leads?
+    for (const key of LEAD_ARRAY_KEYS) {
+      if (looksLikeLeadArray(flat[key])) {
+        collect(flat[key], depth + 1);
+        return;
       }
-      collected.push(flat);
     }
+
+    // A wrapper with no recognisable key: if its only value is an array of
+    // rows (and it carries no lead identifier), expand that array instead of
+    // storing it as a report of a single lead.
+    if (!rowLeadId(flat)) {
+      const arrays = Object.values(flat).filter(looksLikeLeadArray);
+      if (arrays.length === 1) {
+        collect(arrays[0], depth + 1);
+        return;
+      }
+    }
+
+    collected.push(flat);
   }
 
   collect(payload, 0);
 
-  // De-duplicate identical rows that can appear when n8n double-wraps.
+  // De-duplicate identical rows that can appear when a response is scanned
+  // twice or n8n double-wraps an item.
   const seen = new Set<string>();
   const unique: Row[] = [];
   for (const row of collected) {
@@ -111,39 +110,160 @@ export function normalizeRows(payload: unknown): Row[] {
   return unique;
 }
 
-/**
- * Parse an n8n response body into rows. Handles plain JSON, a single object,
- * and newline-delimited JSON (one row per line).
- */
-export function parseResponseText(text: string): Row[] {
-  const trimmed = text.trim();
-  if (!trimmed) return [];
+/** True when the character can begin a JSON value we care about. */
+function isJsonStart(char: string) {
+  return char === "{" || char === "[";
+}
 
-  // Try whole-body JSON first.
-  try {
-    const parsed = JSON.parse(trimmed);
-    const rows = normalizeRows(parsed);
-    if (rows.length) return rows;
-  } catch {
-    // Fall through to line-by-line parsing.
+/**
+ * Split an incoming body into complete JSON documents.
+ *
+ * n8n can answer in several ways: one array with every lead, one object per
+ * lead (newline delimited, or several objects written back to back onto the
+ * same stream), a `data:`-prefixed Server-Sent-Events stream, or a normally
+ * formatted JSON document. This scanner walks the text, tracks string escapes
+ * and nesting, and returns every complete top-level document together with the
+ * leftover text of a document that is still incomplete.
+ */
+export function scanJsonDocuments(input: string): {
+  docs: unknown[];
+  rest: string;
+} {
+  const docs: unknown[] = [];
+  let index = 0;
+  const length = input.length;
+
+  while (index < length) {
+    const char = input[index];
+
+    // Whitespace, separators and SSE framing between documents.
+    if (
+      char === " " ||
+      char === "\n" ||
+      char === "\r" ||
+      char === "\t" ||
+      char === ","
+    ) {
+      index += 1;
+      continue;
+    }
+
+    if (input.startsWith("data:", index)) {
+      index += 5;
+      continue;
+    }
+
+    if (input.startsWith("event:", index) || input.startsWith("id:", index)) {
+      const newline = input.indexOf("\n", index);
+      if (newline === -1) return { docs, rest: "" };
+      index = newline + 1;
+      continue;
+    }
+
+    if (!isJsonStart(char)) {
+      // Unrecognised framing/characters: skip and keep scanning.
+      index += 1;
+      continue;
+    }
+
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let end = index;
+
+    for (; end < length; end += 1) {
+      const current = input[end];
+
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (current === "\\") escaped = true;
+        else if (current === '"') inString = false;
+        continue;
+      }
+
+      if (current === '"') {
+        inString = true;
+        continue;
+      }
+
+      if (current === "{" || current === "[") depth += 1;
+      else if (current === "}" || current === "]") {
+        depth -= 1;
+        if (depth === 0) {
+          end += 1;
+          break;
+        }
+      }
+    }
+
+    if (depth !== 0) {
+      // The last document is still arriving; keep it for the next chunk.
+      return { docs, rest: input.slice(index) };
+    }
+
+    const raw = input.slice(index, end);
+    try {
+      docs.push(JSON.parse(raw));
+    } catch {
+      // Not valid JSON (a stray brace in prose); ignore it.
+    }
+    index = end;
   }
 
-  // Newline-delimited JSON.
+  return { docs, rest: "" };
+}
+
+/** Parse a whole response body into lead rows (kept for callers/tests). */
+export function parseResponseText(text: string): Row[] {
+  const { docs } = scanJsonDocuments(text);
   const rows: Row[] = [];
-  for (const line of trimmed.split(/\r?\n/)) {
-    const piece = line.trim();
-    if (!piece) continue;
-    try {
-      const parsed = JSON.parse(piece);
-      rows.push(...normalizeRows(parsed));
-    } catch {
-      // Ignore unparseable lines.
+  for (const doc of docs) rows.push(...normalizeRows(doc));
+  return rows;
+}
+
+/**
+ * Read an n8n response as it arrives and hand each JSON document to
+ * `onDocument` as soon as it is complete. This is what lets the app accept
+ * answers one lead at a time: every returned lead is applied immediately
+ * instead of only the first one being read.
+ */
+export async function readResponseDocuments(
+  response: Response,
+  onDocument: (document: unknown) => Promise<void> | void,
+): Promise<void> {
+  const body = response.body;
+
+  if (!body) {
+    const { docs } = scanJsonDocuments(await response.text());
+    for (const doc of docs) await onDocument(doc);
+    return;
+  }
+
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  // Guard against an unbounded body: a lead's JSON is tiny.
+  const MAX_BUFFER = 8_000_000;
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+
+    buffer += decoder.decode(value, { stream: true });
+
+    const { docs, rest } = scanJsonDocuments(buffer);
+    buffer = rest;
+    for (const doc of docs) await onDocument(doc);
+
+    if (buffer.length > MAX_BUFFER) {
+      await reader.cancel().catch(() => undefined);
+      break;
     }
   }
-  if (rows.length) return rows;
 
-  // Last resort: comma/brace recovery is not attempted; return empty.
-  return [];
+  buffer += decoder.decode();
+  const { docs } = scanJsonDocuments(buffer);
+  for (const doc of docs) await onDocument(doc);
 }
 
 function asText(value: unknown) {
@@ -232,7 +352,7 @@ export function extractResult(
   }
 
   // Fall back to the first plausible text field that is not a sent label or id.
-  for (const [key, value] of extra) {
+  for (const [, value] of extra) {
     const text = asText(value);
     if (text) return text;
   }
