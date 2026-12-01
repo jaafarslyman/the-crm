@@ -112,27 +112,40 @@ export default function CampaignDetail({
     setError(null);
 
     try {
-      // The whole batch is handed to n8n in one request; the answers come back
-      // in the response and are written into the leads by the server route.
-      const response = await fetch("/api/campaigns/dispatch", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ campaignId: initialCampaign.id }),
-      });
+      // n8n answers one lead at a time, so dispatch is called per pending lead;
+      // each response updates that lead's row while the rest stay "Waiting…".
+      for (;;) {
+        if (!runningRef.current) break;
 
-      const payload = (await response.json().catch(() => null)) as
-        | { applied?: number; missing?: number; error?: string }
-        | null;
+        const response = await fetch("/api/campaigns/dispatch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ campaignId: initialCampaign.id }),
+        });
 
-      if (!response.ok) {
-        setError(payload?.error ?? "n8n could not finish this campaign.");
-        return;
-      }
+        const payload = (await response.json().catch(() => null)) as
+          | { applied?: number; missing?: number; error?: string; done?: boolean; status?: number }
+          | null;
 
-      if (payload?.missing) {
-        setError(
-          `${payload.missing.toLocaleString()} lead(s) came back from n8n without a result.`,
-        );
+        if (response.status === 409) {
+          // Paused (or paused mid-run): stop quietly.
+          break;
+        }
+
+        if (!response.ok) {
+          setError(payload?.error ?? "n8n could not finish this campaign.");
+          break;
+        }
+
+        if (payload?.missing) {
+          setError(
+            `${payload.missing.toLocaleString()} lead(s) came back from n8n without a result.`,
+          );
+        }
+
+        await reload();
+
+        if (payload?.done) break;
       }
     } catch (caught) {
       setError(

@@ -9,7 +9,6 @@ import {
 
 export const dynamic = "force-dynamic";
 
-/** Whole batches are worth waiting for; slower than this is a stalled workflow. */
 const TIMEOUT_MS = 120_000;
 const PAGE = 500;
 
@@ -91,27 +90,30 @@ export async function POST(request: Request) {
   const columns = (columnRows ?? []) as Column[];
   const columnNames = new Map(columns.map((column) => [column.id, column.name]));
 
-  const items: Item[] = [];
-  for (let from = 0; ; from += PAGE) {
-    const { data, error } = await supabase
-      .from("filtration_items")
-      .select("id, lead_id, input, position")
-      .eq("campaign_id", campaignId)
-      .eq("status", "pending")
-      .order("position", { ascending: true })
-      .range(from, from + PAGE - 1);
+  const { data: pendingRows, error: pendingError } = await supabase
+    .from("filtration_items")
+    .select("id, lead_id, input, position")
+    .eq("campaign_id", campaignId)
+    .eq("status", "pending")
+    .order("position", { ascending: true })
+    .limit(1);
 
-    if (error) {
-      return NextResponse.json({ error: error.message }, { status: 500 });
-    }
-
-    const batch = (data ?? []) as Item[];
-    items.push(...batch);
-    if (batch.length < PAGE) break;
+  if (pendingError) {
+    return NextResponse.json({ error: pendingError.message }, { status: 500 });
   }
 
-  if (!items.length) {
-    return NextResponse.json({ ok: true, sent: 0, applied: 0, missing: 0 });
+  const item = (pendingRows?.[0] ?? null) as Item | null;
+
+  if (!item) {
+    if (campaign.status !== "paused") {
+      const done = campaign.processed + campaign.failed >= campaign.total;
+      await supabase
+        .from("filtration_campaigns")
+        .update({ status: done ? (campaign.failed > 0 ? "failed" : "done") : "running" })
+        .eq("id", campaignId);
+    }
+
+    return NextResponse.json({ ok: true, sent: 0, applied: 0, missing: 0, done: true });
   }
 
   const outputName =
@@ -121,25 +123,19 @@ export async function POST(request: Request) {
     campaign.output_instruction?.trim() ||
     `write your result in the column named '${outputName}'`;
 
-  // Every lead becomes one object: its sent values under their headers, plus the
-  // lead id so the answer can be matched back to the lead it describes.
   const labels = new Set<string>(["prompt", "output"]);
   const byLeadId = new Map<string, Item>();
+  if (item.lead_id) byLeadId.set(item.lead_id, item);
 
-  const leads = items.map((item) => {
-    const row: Record<string, string> = {};
+  const leadRow: Record<string, string> = {};
+  for (const [columnId, value] of Object.entries(item.input ?? {})) {
+    const name = columnNames.get(columnId) ?? "Column";
+    leadRow[name] = value ?? "";
+    labels.add(name);
+  }
+  leadRow.lead_id = item.lead_id ?? item.id;
 
-    for (const [columnId, value] of Object.entries(item.input ?? {})) {
-      const name = columnNames.get(columnId) ?? "Column";
-      row[name] = value ?? "";
-      labels.add(name);
-    }
-
-    row.lead_id = item.lead_id ?? item.id;
-    if (item.lead_id) byLeadId.set(item.lead_id, item);
-
-    return row;
-  });
+  const leads = [leadRow];
 
   let response: Response;
   try {
@@ -149,9 +145,6 @@ export async function POST(request: Request) {
         "Content-Type": "application/json",
         Accept: "application/json",
       },
-      // Leads go out as an array (one object per lead) so n8n can split it
-      // inside the workflow; the prompt and the output instruction travel as
-      // their own items next to it.
       body: JSON.stringify([
         { leads },
         { prompt: campaign.prompt },
@@ -164,15 +157,23 @@ export async function POST(request: Request) {
       caught instanceof Error ? caught.message : "The request failed.";
 
     await supabase
-      .from("filtration_campaigns")
-      .update({
-        status: "failed",
-        last_error: `n8n could not be reached: ${message}`.slice(0, 800),
-      })
-      .eq("id", campaignId);
+      .from("filtration_items")
+      .update({ status: "failed", error: `n8n could not be reached: ${message}`.slice(0, 800) })
+      .eq("id", item.id);
+
+    if (campaign.status !== "paused") {
+      await supabase
+        .from("filtration_campaigns")
+        .update({
+          status: "failed",
+          failed: campaign.failed + 1,
+          last_error: `n8n could not be reached: ${message}`.slice(0, 800),
+        })
+        .eq("id", campaignId);
+    }
 
     return NextResponse.json(
-      { error: `n8n could not be reached: ${message}`, applied: 0 },
+      { error: `n8n could not be reached: ${message}`, applied: 0, missing: 1, done: false },
       { status: 502 },
     );
   }
@@ -184,11 +185,25 @@ export async function POST(request: Request) {
     const message = `n8n answered ${response.status}${detail ? `: ${detail}` : "."}`;
 
     await supabase
-      .from("filtration_campaigns")
-      .update({ status: "failed", last_error: message.slice(0, 800) })
-      .eq("id", campaignId);
+      .from("filtration_items")
+      .update({ status: "failed", error: message.slice(0, 800) })
+      .eq("id", item.id);
 
-    return NextResponse.json({ error: message, applied: 0 }, { status: 502 });
+    if (campaign.status !== "paused") {
+      await supabase
+        .from("filtration_campaigns")
+        .update({
+          status: "failed",
+          failed: campaign.failed + 1,
+          last_error: message.slice(0, 800),
+        })
+        .eq("id", campaignId);
+    }
+
+    return NextResponse.json(
+      { error: message, applied: 0, missing: 1, done: false },
+      { status: 502 },
+    );
   }
 
   let payload: unknown = null;
@@ -201,99 +216,127 @@ export async function POST(request: Request) {
   if (!payload) {
     const message =
       "n8n did not answer with JSON. Set the webhook to respond with the result items.";
-    await supabase
-      .from("filtration_campaigns")
-      .update({ status: "failed", last_error: message })
-      .eq("id", campaignId);
 
-    return NextResponse.json({ error: message, applied: 0 }, { status: 502 });
+    await supabase
+      .from("filtration_items")
+      .update({ status: "failed", error: message })
+      .eq("id", item.id);
+
+    if (campaign.status !== "paused") {
+      await supabase
+        .from("filtration_campaigns")
+        .update({
+          status: "failed",
+          failed: campaign.failed + 1,
+          last_error: message,
+        })
+        .eq("id", campaignId);
+    }
+
+    return NextResponse.json(
+      { error: message, applied: 0, missing: 1, done: false },
+      { status: 502 },
+    );
   }
 
   const rows = normalizeRows(payload);
-  const handled = new Set<string>();
-  let applied = 0;
 
+  let matchedRow: (typeof rows)[number] | undefined;
   for (const row of rows) {
     const leadId = rowLeadId(row);
-    let item = leadId ? byLeadId.get(leadId) : undefined;
-
-    if (!item) {
-      // A workflow that drops the id is matched by the order it returns rows in.
-      item = items.find((candidate) => !handled.has(candidate.id));
+    if (leadId && byLeadId.has(leadId)) {
+      matchedRow = row;
+      break;
     }
+  }
+  if (!matchedRow && rows.length) matchedRow = rows[0];
 
-    if (!item || handled.has(item.id)) continue;
+  let applied = 0;
+  let missing = 0;
 
-    const result = extractResult(row, outputName, labels);
-    if (!result) continue;
-
-    if (item.lead_id && campaign.output_column_id) {
-      const { data: lead } = await supabase
-        .from("leads")
-        .select("id, values")
-        .eq("id", item.lead_id)
-        .maybeSingle();
-
-      if (lead) {
-        const values = {
-          ...((lead.values as Record<string, string> | null) ?? {}),
-          [campaign.output_column_id]: result,
-        };
-
-        const { error: writeError } = await supabase
+  if (matchedRow) {
+    const result = extractResult(matchedRow, outputName, labels);
+    if (result) {
+      if (item.lead_id && campaign.output_column_id) {
+        const { data: lead } = await supabase
           .from("leads")
-          .update({ values })
-          .eq("id", lead.id);
+          .select("id, values")
+          .eq("id", item.lead_id)
+          .maybeSingle();
 
-        if (writeError) continue;
+        if (lead) {
+          const values = {
+            ...((lead.values as Record<string, string> | null) ?? {}),
+            [campaign.output_column_id]: result,
+          };
+
+          await supabase
+            .from("leads")
+            .update({ values })
+            .eq("id", lead.id);
+        }
       }
+
+      const { error: itemError } = await supabase
+        .from("filtration_items")
+        .update({ status: "done", result, model: "n8n", error: null })
+        .eq("id", item.id);
+
+      if (!itemError) {
+        applied = 1;
+      } else {
+        missing = 1;
+      }
+    } else {
+      missing = 1;
     }
-
-    const { error: itemError } = await supabase
-      .from("filtration_items")
-      .update({ status: "done", result, model: "n8n", error: null })
-      .eq("id", item.id);
-
-    if (itemError) continue;
-
-    handled.add(item.id);
-    applied += 1;
+  } else {
+    missing = 1;
   }
 
-  const missing = items.filter((item) => !handled.has(item.id));
-
-  if (missing.length) {
+  if (missing) {
     await supabase
       .from("filtration_items")
       .update({ status: "failed", error: "n8n returned no result for this lead." })
-      .in(
-        "id",
-        missing.map((item) => item.id),
-      );
+      .eq("id", item.id);
   }
 
+  const { count: remaining } = await supabase
+    .from("filtration_items")
+    .select("id", { count: "exact", head: true })
+    .eq("campaign_id", campaignId)
+    .eq("status", "pending");
+
+  const morePending = (remaining ?? 0) > 0;
+
   const processed = campaign.processed + applied;
-  const failed = campaign.failed + missing.length;
-  const finished = processed + failed >= campaign.total;
+  const failed = campaign.failed + missing;
 
-  const status = !finished ? "running" : missing.length ? "failed" : "done";
-
-  await supabase
-    .from("filtration_campaigns")
-    .update({
-      processed,
-      failed,
-      status,
-      last_error: missing.length
-        ? `n8n returned no result for ${missing.length.toLocaleString()} lead(s).`
-        : null,
-    })
-    .eq("id", campaignId);
+  if (campaign.status !== "paused") {
+    const status = morePending ? "running" : failed > 0 ? "failed" : "done";
+    await supabase
+      .from("filtration_campaigns")
+      .update({
+        processed,
+        failed,
+        status,
+        last_error: missing
+          ? "n8n returned no result for this lead."
+          : null,
+      })
+      .eq("id", campaignId);
+  } else {
+    await supabase
+      .from("filtration_campaigns")
+      .update({ processed, failed })
+      .eq("id", campaignId);
+  }
 
   return NextResponse.json({
     ok: true,
-    sent: items.length,
+    sent: 1,
     applied,
-    missing: missing.length,
+    missing,
+    done: !morePending,
   });
 }
