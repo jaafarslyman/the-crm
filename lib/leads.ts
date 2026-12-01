@@ -37,6 +37,20 @@ export function newHeaderName(key: string) {
   return key.slice(NEW_HEADER_PREFIX.length);
 }
 
+export const ROW_CELL_PREFIX = "cell:";
+
+/**
+ * A cell of a lead imported before the table had a single header. It has no
+ * column to belong to yet, so it is kept by the position it had in the file.
+ */
+export function rowCellKey(index: number) {
+  return `${ROW_CELL_PREFIX}${index}`;
+}
+
+export function isRowCellKey(key: string) {
+  return key.startsWith(ROW_CELL_PREFIX);
+}
+
 export function normalizeHeader(value: string) {
   return value
     .trim()
@@ -105,12 +119,17 @@ export function healValues(
   }
   duplicated.forEach((name) => byName.delete(name));
 
+  // Cells saved without headers are positional: the first header added takes
+  // the first cell, so the values reappear once the table has columns.
+  const ordered = [...columns].sort((a, b) => a.position - b.position);
+
   const next: Record<string, string> = { ...values };
   for (const key of stray) {
-    const name = normalizeHeader(
-      isNewHeaderKey(key) ? newHeaderName(key) : key,
-    );
-    const column = name ? byName.get(name) : undefined;
+    const column = isRowCellKey(key)
+      ? ordered[Number(key.slice(ROW_CELL_PREFIX.length))]
+      : byName.get(
+          normalizeHeader(isNewHeaderKey(key) ? newHeaderName(key) : key),
+        );
     if (!column) continue;
     const value = values[key];
     delete next[key];

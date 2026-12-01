@@ -24,6 +24,7 @@ import {
   checkboxCellValue,
   matchColumn,
   newHeaderKey,
+  rowCellKey,
   type ImportIdentity,
   type LeadColumn,
   type LeadDraft,
@@ -43,6 +44,12 @@ type BulkLeadsDialogProps = {
 };
 
 type Source = "upload" | "drive" | "paste";
+
+/**
+ * With no headers in the table the file's first row is ambiguous: it is either
+ * the header row or the first lead.
+ */
+type HeaderMode = "headers" | "none";
 
 type Preview = {
   rows: LeadDraft[];
@@ -186,6 +193,13 @@ export default function BulkLeadsDialog({
   // The file this preview came from, and how much of it is already saved.
   const [resumeKey, setResumeKey] = useState<string | null>(null);
   const [resumed, setResumed] = useState(0);
+  const [headerMode, setHeaderMode] = useState<HeaderMode | null>(null);
+  // A parsed file waiting for the header question to be answered.
+  const [pendingImport, setPendingImport] = useState<{
+    raw: string;
+    key: string;
+    firstRow: string[];
+  } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   // Rows already saved by a failed import, so trying again sends only the rest.
   const importedRef = useRef(0);
@@ -203,6 +217,8 @@ export default function BulkLeadsDialog({
     setImportError(null);
     setResumeKey(null);
     setResumed(0);
+    setHeaderMode(null);
+    setPendingImport(null);
     importedRef.current = 0;
   }, [open]);
 
@@ -212,13 +228,34 @@ export default function BulkLeadsDialog({
     setImportError(null);
     setResumeKey(null);
     setResumed(0);
+    setPendingImport(null);
     importedRef.current = 0;
   }
 
-  function buildPreview(raw: string): Preview {
+  function buildPreview(raw: string, mode: HeaderMode): Preview {
     const table = parseCsv(raw);
 
     if (table.length === 0) throw new Error("The CSV is empty.");
+
+    // Without headers every row of the file is a lead. Cells keep the position
+    // they had in the file so adding headers later can still show them.
+    if (mode === "none") {
+      const rows = table
+        .map((cells) => {
+          const draft: LeadDraft = {};
+          cells.forEach((cell, index) => {
+            const value = cell.trim();
+            if (value) draft[rowCellKey(index)] = value;
+          });
+          return draft;
+        })
+        .filter((draft) => Object.keys(draft).length > 0);
+
+      if (!rows.length) throw new Error("No lead rows found in the CSV.");
+
+      return { rows, matched: [], newHeaders: [], ignored: [] };
+    }
+
     if (table.length < 2) {
       throw new Error("Add a header row and at least one lead below it.");
     }
@@ -322,11 +359,9 @@ export default function BulkLeadsDialog({
     };
   }
 
-  function applyText(raw: string, key: string = textFingerprint(raw)) {
-    setRawText(raw);
-    setImportError(null);
+  function showPreview(raw: string, key: string, mode: HeaderMode) {
     try {
-      const next = buildPreview(raw);
+      const next = buildPreview(raw, mode);
       const record = readResume(key);
       // A record only applies to the same number of rows: a changed file is a
       // different import.
@@ -337,15 +372,55 @@ export default function BulkLeadsDialog({
       setResumed(already);
       setPreview(next);
       setParseError(null);
+      setPendingImport(null);
     } catch (caught) {
       setPreview(null);
       setResumeKey(null);
       setResumed(0);
+      setPendingImport(null);
       importedRef.current = 0;
       setParseError(
         caught instanceof Error ? caught.message : "Could not read the CSV.",
       );
     }
+  }
+
+  function applyText(raw: string, key: string = textFingerprint(raw)) {
+    setRawText(raw);
+    setImportError(null);
+
+    const mode = columns.length ? "headers" : headerMode;
+    if (mode) {
+      showPreview(raw, key, mode);
+      return;
+    }
+
+    // No headers in the table: ask whether this file brings them.
+    try {
+      const table = parseCsv(raw);
+      if (!table.length) throw new Error("The CSV is empty.");
+
+      setPreview(null);
+      setResumeKey(null);
+      setResumed(0);
+      setParseError(null);
+      importedRef.current = 0;
+      setPendingImport({
+        raw,
+        key,
+        firstRow: table[0].map((cell) => cell.trim()),
+      });
+    } catch (caught) {
+      setPendingImport(null);
+      setParseError(
+        caught instanceof Error ? caught.message : "Could not read the CSV.",
+      );
+    }
+  }
+
+  function chooseHeaderMode(mode: HeaderMode) {
+    setHeaderMode(mode);
+    if (pendingImport) showPreview(pendingImport.raw, pendingImport.key, mode);
   }
 
   function startOver() {
@@ -443,8 +518,9 @@ export default function BulkLeadsDialog({
         <DialogHeader>
           <DialogTitle>Add a list of leads</DialogTitle>
           <DialogDescription>
-            Upload a CSV file, fetch one from Google Drive, or paste CSV text.
-            The first row must contain your header names.
+            {columns.length
+              ? "Upload a CSV file, fetch one from Google Drive, or paste CSV text. The first row must contain your header names."
+              : "Upload a CSV file, fetch one from Google Drive, or paste CSV text. This table has no headers yet, so you choose whether the first row is them."}
           </DialogDescription>
         </DialogHeader>
 
@@ -553,6 +629,39 @@ export default function BulkLeadsDialog({
             </p>
           )}
 
+          {pendingImport && (
+            <div className="rounded-xl border border-border bg-[#fbfbfd] px-4 py-3">
+              <p className="text-[12.5px] font-medium text-foreground">
+                Use the first row as headers?
+              </p>
+              <p className="mt-1 text-[11.5px] leading-[1.45] text-soft">
+                This table has no headers yet. The first row of your file can
+                name its columns, or every row can be added as a lead without
+                headers.
+              </p>
+              <p className="mt-2 truncate font-mono text-[11.5px] text-subtle">
+                {pendingImport.firstRow.filter(Boolean).join(", ") ||
+                  "(first row is empty)"}
+              </p>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => chooseHeaderMode("headers")}
+                >
+                  Use as headers
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => chooseHeaderMode("none")}
+                >
+                  Add without headers
+                </Button>
+              </div>
+            </div>
+          )}
+
           {parseError && (
             <p
               role="alert"
@@ -585,9 +694,16 @@ export default function BulkLeadsDialog({
                   </button>
                 </p>
               )}
-              <p className="mt-1.5 text-[11.5px] leading-[1.45] text-soft">
-                Matched headers: {preview.matched.join(", ")}
-              </p>
+              {preview.matched.length > 0 && (
+                <p className="mt-1.5 text-[11.5px] leading-[1.45] text-soft">
+                  Matched headers: {preview.matched.join(", ")}
+                </p>
+              )}
+              {!columns.length && headerMode === "none" && (
+                <p className="mt-1.5 text-[11.5px] leading-[1.45] text-soft">
+                  Added without headers: every row of the file becomes a lead.
+                </p>
+              )}
               <p className="mt-1 text-[11.5px] leading-[1.45] text-subtle">
                 Leads that are already in the table are updated with the cells
                 they are missing, not added twice.

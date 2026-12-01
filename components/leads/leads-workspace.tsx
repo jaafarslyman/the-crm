@@ -239,7 +239,6 @@ export default function LeadsWorkspace({
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 px-5 py-3.5 sm:px-6">
         <div className="flex items-center gap-2">
           <AddLeadsMenu
-            disabled={!columns.length}
             onSingle={() => setLeadDialog({ lead: null })}
             onBulk={() => setBulkOpen(true)}
           />
@@ -430,22 +429,33 @@ export default function LeadsWorkspace({
                 <Sheet className="size-5" />
               </span>
               <h2 className="text-[15px] leading-none font-semibold tracking-[-0.01em]">
-                Build your leads table
+                {total > 0 ? "Your leads are here" : "Build your leads table"}
               </h2>
               <p className="mt-2 text-[12.5px] leading-[1.5] text-soft">
-                Start with a header — a column like Name, Email or Company. You
-                choose whether each one is required, and whether it holds text
-                or a checkbox.
+                {total > 0
+                  ? `${total.toLocaleString()} ${
+                      total === 1 ? "lead is" : "leads are"
+                    } saved without headers. Add a header and its values appear, or import more leads.`
+                  : "Start with a header — a column like Name, Email or Company — or upload a list of leads and choose whether its first row is the headers."}
               </p>
-              <Button
-                variant="primary"
-                size="md"
-                onClick={() => setHeaderDialog({ column: null })}
-                className="mt-5"
-              >
-                <Plus className="size-4" />
-                Add your first header
-              </Button>
+              <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+                <Button
+                  variant="primary"
+                  size="md"
+                  onClick={() => setHeaderDialog({ column: null })}
+                >
+                  <Plus className="size-4" />
+                  Add your first header
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="md"
+                  onClick={() => setBulkOpen(true)}
+                >
+                  <Sheet className="size-4" />
+                  Add leads
+                </Button>
+              </div>
             </div>
           </div>
         ) : (
@@ -554,6 +564,10 @@ export default function LeadsWorkspace({
           } else {
             await addLead(values);
           }
+          setLeadDialog(null);
+        }}
+        onCreateHeaders={async (names) => {
+          for (const name of names) await addColumn(name, false);
           setLeadDialog(null);
         }}
       />
