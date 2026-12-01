@@ -149,11 +149,14 @@ export async function POST(request: Request) {
         "Content-Type": "application/json",
         Accept: "application/json",
       },
-      body: JSON.stringify({
-        prompt: campaign.prompt,
-        output: instruction,
-        leads,
-      }),
+      // Leads go out as an array (one object per lead) so n8n can split it
+      // inside the workflow; the prompt and the output instruction travel as
+      // their own items next to it.
+      body: JSON.stringify([
+        { leads },
+        { prompt: campaign.prompt },
+        { output: instruction },
+      ]),
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
   } catch (caught) {
