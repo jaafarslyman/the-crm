@@ -3,7 +3,7 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import {
   N8N_WEBHOOK_URL,
   extractResult,
-  normalizeRows,
+  parseResponseText,
   rowLeadId,
 } from "@/lib/n8n";
 
@@ -155,10 +155,26 @@ export async function POST(request: Request) {
       labels.add(name);
     }
 
-    row.lead_id = item.lead_id ?? item.id;
+    // Send the lead's database id as the handle; fall back to the queue row id
+    // when a lead row has none, so n8n can still echo an identifier back.
+    const handle = item.lead_id ?? item.id;
+    row.lead_id = handle;
+    byLeadId.set(handle, item);
     if (item.lead_id) byLeadId.set(item.lead_id, item);
+    byLeadId.set(item.id, item);
 
     return row;
+  });
+
+  // Per-item input values keyed by column name, used to match results when n8n
+  // drops or renames the lead handle.
+  const itemInputByName = items.map((item) => {
+    const byName: Record<string, string> = {};
+    for (const [columnId, value] of Object.entries(item.input ?? {})) {
+      const name = columnNames.get(columnId) ?? "Column";
+      byName[name] = value ?? "";
+    }
+    return byName;
   });
 
   let response: Response;
@@ -254,14 +270,9 @@ export async function POST(request: Request) {
     text.slice(0, 2000),
   );
 
-  let payload: unknown = null;
-  try {
-    payload = JSON.parse(text);
-  } catch {
-    payload = null;
-  }
+  const rows = parseResponseText(text);
 
-  if (!payload) {
+  if (!rows.length) {
     const message =
       "n8n did not answer with JSON. Set the webhook to respond with the result items.";
 
@@ -289,18 +300,57 @@ export async function POST(request: Request) {
       { status: 502 },
     );
   }
-
-  const rows = normalizeRows(payload);
   console.log("[dispatch] normalized rows:", rows.length, JSON.stringify(rows).slice(0, 2000));
   const handled = new Set<string>();
   let applied = 0;
 
   for (const row of rows) {
     const leadId = rowLeadId(row);
-    let item = leadId ? byLeadId.get(leadId) : undefined;
+    let item: Item | undefined;
 
+    // 1. Direct handle match (lead id or queue id).
+    if (leadId) {
+      item = byLeadId.get(leadId);
+      if (!item) {
+        item = items.find(
+          (candidate) => candidate.id === leadId && !handled.has(candidate.id),
+        );
+      }
+    }
+
+    // 2. Match by echoed input values when the handle is missing/renamed.
     if (!item) {
-      // A workflow that drops the id is matched by the order it returns rows in.
+      let bestScore = 0;
+      let bestItem: Item | undefined;
+      let tie = false;
+      for (let i = 0; i < items.length; i++) {
+        const candidate = items[i];
+        if (handled.has(candidate.id)) continue;
+        const byName = itemInputByName[i];
+        let score = 0;
+        for (const [name, value] of Object.entries(byName)) {
+          const trimmed = (value ?? "").trim();
+          if (!trimmed) continue;
+          const rowValue = row[name];
+          if (rowValue != null && String(rowValue).trim() === trimmed) {
+            score += 1;
+          }
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          bestItem = candidate;
+          tie = false;
+        } else if (score === bestScore && score > 0) {
+          tie = true;
+        }
+      }
+      if (bestItem && bestScore > 0 && !tie) {
+        item = bestItem;
+      }
+    }
+
+    // 3. Positional fallback for ordered responses without any identifier.
+    if (!item) {
       item = items.find((candidate) => !handled.has(candidate.id));
     }
 
