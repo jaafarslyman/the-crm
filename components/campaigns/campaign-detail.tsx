@@ -31,7 +31,6 @@ import {
   type LeadGroup,
 } from "@/lib/groups";
 import type { LeadColumn } from "@/lib/leads";
-import { nextMidnightIso } from "@/lib/ai";
 import { getSupabaseBrowserClient } from "@/lib/supabase/client";
 
 const DISPLAY_LIMIT = 1000;
@@ -67,7 +66,6 @@ export default function CampaignDetail({
   const [error, setError] = useState<string | null>(initialCampaign.last_error);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
-  const stopRef = useRef(false);
   const runningRef = useRef(false);
   const autoStarted = useRef(false);
 
@@ -110,68 +108,31 @@ export default function CampaignDetail({
   const runLoop = useCallback(async () => {
     if (runningRef.current) return;
     runningRef.current = true;
-    stopRef.current = false;
     setRunning(true);
     setError(null);
 
     try {
-      for (;;) {
-        if (stopRef.current) break;
+      // The whole batch is handed to n8n in one request; the answers come back
+      // in the response and are written into the leads by the server route.
+      const response = await fetch("/api/campaigns/dispatch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ campaignId: initialCampaign.id }),
+      });
 
-        const { data: next, error: nextError } = await supabase
-          .from("filtration_items")
-          .select("id")
-          .eq("campaign_id", initialCampaign.id)
-          .eq("status", "pending")
-          .order("position", { ascending: true })
-          .limit(1)
-          .maybeSingle();
+      const payload = (await response.json().catch(() => null)) as
+        | { applied?: number; missing?: number; error?: string }
+        | null;
 
-        if (nextError) {
-          setError(nextError.message);
-          break;
-        }
-        if (!next) break;
+      if (!response.ok) {
+        setError(payload?.error ?? "n8n could not finish this campaign.");
+        return;
+      }
 
-        const itemId = (next as { id: string }).id;
-        const response = await fetch("/api/ai/run", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            campaignId: initialCampaign.id,
-            itemId,
-            resetAt: nextMidnightIso(),
-          }),
-        });
-
-        const payload = (await response.json().catch(() => null)) as
-          | { result?: string; model?: string; processed?: number; error?: string }
-          | null;
-
-        if (!response.ok) {
-          // A pause from another tab is not a failure.
-          if (response.status === 409) break;
-          setError(payload?.error ?? "The model could not finish this lead.");
-          break;
-        }
-
-        setItems((current) =>
-          current.map((item) =>
-            item.id === itemId
-              ? {
-                  ...item,
-                  status: "done",
-                  result: payload?.result ?? "",
-                  model: payload?.model ?? null,
-                  error: null,
-                }
-              : item,
-          ),
+      if (payload?.missing) {
+        setError(
+          `${payload.missing.toLocaleString()} lead(s) came back from n8n without a result.`,
         );
-        setCampaign((current) => ({
-          ...current,
-          processed: payload?.processed ?? current.processed + 1,
-        }));
       }
     } catch (caught) {
       setError(
@@ -182,7 +143,7 @@ export default function CampaignDetail({
       setRunning(false);
       await reload();
     }
-  }, [initialCampaign.id, reload, supabase]);
+  }, [initialCampaign.id, reload]);
 
   useEffect(() => {
     if (autoStarted.current) return;
@@ -211,7 +172,6 @@ export default function CampaignDetail({
   }
 
   async function pause() {
-    stopRef.current = true;
     await setStatus("paused");
   }
 
@@ -427,7 +387,7 @@ export default function CampaignDetail({
               size="md"
               onClick={() => void retryFailed()}
               disabled={busy || running}
-              title="Send the failed leads through the model again"
+              title="Send the failed leads to n8n again"
             >
               <RotateCcw className="size-3.5" />
               Retry failed
@@ -511,7 +471,7 @@ export default function CampaignDetail({
         {running && (
           <p className="flex items-center gap-2 text-[12px] leading-none text-soft">
             <Loader2 className="size-3.5 animate-spin" />
-            Sending one lead at a time…
+            Sending the pending leads to n8n…
           </p>
         )}
 

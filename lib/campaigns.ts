@@ -12,6 +12,8 @@ export type Campaign = {
   prompt: string;
   column_ids: string[];
   output_column_id: string | null;
+  /** The exact line sent to n8n telling it where the answers belong. */
+  output_instruction: string | null;
   group_id: string | null;
   saved_group_id: string | null;
   last_error: string | null;
@@ -31,8 +33,8 @@ export type CampaignItem = {
   position: number;
 };
 
-export const CAMPAIGN_SELECT =
-  "id, name, status, total, processed, failed, prompt, column_ids, output_column_id, group_id, saved_group_id, last_error, created_at";
+/** Everything on the campaign row; tolerant of the optional instruction column. */
+export const CAMPAIGN_SELECT = "*";
 
 const READ_PAGE = 1000;
 const ITEM_CHUNK = 200;
@@ -80,8 +82,29 @@ type CreateCampaignInput = {
   /** Send the answer here, or create this header first. */
   outputColumnId: string | null;
   newOutputColumnName: string | null;
+  /** Allowed to replace values that are already in the chosen header. */
+  overwriteExisting: boolean;
   onProgress?: (done: number, total: number) => void;
 };
+
+/**
+ * The line n8n receives about its output, in the three shapes the flow allows:
+ * a brand new header, an existing header that is overwritten, or an empty one.
+ */
+export function buildOutputInstruction(input: {
+  name: string;
+  isNew: boolean;
+  overwrite: boolean;
+}) {
+  const quoted = `'${input.name}'`;
+  if (input.isNew) {
+    return `write your result for each lead in a new column named ${quoted}`;
+  }
+  if (input.overwrite) {
+    return `write your result for each lead under the column named ${quoted}, this column already has value in it so overwrite them with your results`;
+  }
+  return `write your result in the column named ${quoted}`;
+}
 
 /**
  * Creates a campaign: one queue row per lead in the chosen scope, with the
@@ -102,6 +125,8 @@ export async function createCampaign(
   }
 
   let outputColumnId = input.outputColumnId;
+  let outputColumnName = "";
+  let isNewColumn = false;
 
   if (!outputColumnId) {
     const name = (input.newOutputColumnName ?? "").trim();
@@ -127,21 +152,61 @@ export async function createCampaign(
 
     if (columnError) throw new Error(columnError.message);
     outputColumnId = (column as { id: string }).id;
+    outputColumnName = name;
+    isNewColumn = true;
+  } else {
+    const { data: column } = await supabase
+      .from("lead_columns")
+      .select("name")
+      .eq("id", outputColumnId)
+      .maybeSingle();
+
+    outputColumnName = (column as { name: string } | null)?.name ?? "Result";
   }
 
-  const { data: campaignRow, error: campaignError } = await supabase
+  const alreadyFilled = leads.some(
+    (lead) => (lead.values?.[outputColumnId] ?? "").trim() !== "",
+  );
+
+  if (!isNewColumn && alreadyFilled && !input.overwriteExisting) {
+    throw new Error(
+      `“${outputColumnName}” already has values. Choose a new, empty header instead.`,
+    );
+  }
+
+  const outputInstruction = buildOutputInstruction({
+    name: outputColumnName,
+    isNew: isNewColumn,
+    overwrite: !isNewColumn && alreadyFilled && input.overwriteExisting,
+  });
+
+  const campaign = {
+    name: input.name.trim(),
+    group_id: input.groupId,
+    prompt: input.prompt.trim(),
+    column_ids: input.columnIds,
+    output_column_id: outputColumnId,
+    status: "running",
+    total: leads.length,
+  };
+
+  let created = await supabase
     .from("filtration_campaigns")
-    .insert({
-      name: input.name.trim(),
-      group_id: input.groupId,
-      prompt: input.prompt.trim(),
-      column_ids: input.columnIds,
-      output_column_id: outputColumnId,
-      status: "running",
-      total: leads.length,
-    })
+    .insert({ ...campaign, output_instruction: outputInstruction })
     .select("id")
     .single();
+
+  // The instruction column arrives with supabase/n8n-campaigns.sql; until that
+  // is applied the campaign is still created and the line is built at dispatch.
+  if (created.error && /output_instruction/i.test(created.error.message)) {
+    created = await supabase
+      .from("filtration_campaigns")
+      .insert(campaign)
+      .select("id")
+      .single();
+  }
+
+  const { data: campaignRow, error: campaignError } = created;
 
   if (campaignError) throw new Error(campaignError.message);
   const campaignId = (campaignRow as { id: string }).id;

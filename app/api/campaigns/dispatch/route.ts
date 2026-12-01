@@ -1,0 +1,296 @@
+import { NextResponse } from "next/server";
+import { createSupabaseServerClient } from "@/lib/supabase/server";
+import {
+  N8N_WEBHOOK_URL,
+  extractResult,
+  normalizeRows,
+  rowLeadId,
+} from "@/lib/n8n";
+
+export const dynamic = "force-dynamic";
+
+/** Whole batches are worth waiting for; slower than this is a stalled workflow. */
+const TIMEOUT_MS = 120_000;
+const PAGE = 500;
+
+type Campaign = {
+  id: string;
+  name: string;
+  status: string;
+  prompt: string;
+  total: number;
+  processed: number;
+  failed: number;
+  output_column_id: string | null;
+  output_instruction: string | null;
+};
+
+type Item = {
+  id: string;
+  lead_id: string | null;
+  input: Record<string, string> | null;
+  position: number;
+};
+
+type Column = { id: string; name: string };
+
+export async function POST(request: Request) {
+  const supabase = await createSupabaseServerClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+
+  if (!user) {
+    return NextResponse.json({ error: "Sign in first." }, { status: 401 });
+  }
+
+  let body: { campaignId?: string };
+  try {
+    body = await request.json();
+  } catch {
+    return NextResponse.json({ error: "Invalid request." }, { status: 400 });
+  }
+
+  const campaignId = body.campaignId;
+  if (!campaignId) {
+    return NextResponse.json(
+      { error: "A campaign is required." },
+      { status: 400 },
+    );
+  }
+
+  const [{ data: campaignRow, error: campaignError }, { data: columnRows }] =
+    await Promise.all([
+      supabase
+        .from("filtration_campaigns")
+        .select("*")
+        .eq("id", campaignId)
+        .maybeSingle(),
+      supabase.from("lead_columns").select("id, name"),
+    ]);
+
+  if (campaignError) {
+    return NextResponse.json({ error: campaignError.message }, { status: 500 });
+  }
+
+  const campaign = campaignRow as Campaign | null;
+  if (!campaign) {
+    return NextResponse.json(
+      { error: "That campaign no longer exists." },
+      { status: 404 },
+    );
+  }
+
+  if (campaign.status === "paused") {
+    return NextResponse.json(
+      { error: "This campaign is paused." },
+      { status: 409 },
+    );
+  }
+
+  const columns = (columnRows ?? []) as Column[];
+  const columnNames = new Map(columns.map((column) => [column.id, column.name]));
+
+  const items: Item[] = [];
+  for (let from = 0; ; from += PAGE) {
+    const { data, error } = await supabase
+      .from("filtration_items")
+      .select("id, lead_id, input, position")
+      .eq("campaign_id", campaignId)
+      .eq("status", "pending")
+      .order("position", { ascending: true })
+      .range(from, from + PAGE - 1);
+
+    if (error) {
+      return NextResponse.json({ error: error.message }, { status: 500 });
+    }
+
+    const batch = (data ?? []) as Item[];
+    items.push(...batch);
+    if (batch.length < PAGE) break;
+  }
+
+  if (!items.length) {
+    return NextResponse.json({ ok: true, sent: 0, applied: 0, missing: 0 });
+  }
+
+  const outputName =
+    columnNames.get(campaign.output_column_id ?? "") ?? "Result";
+
+  const instruction =
+    campaign.output_instruction?.trim() ||
+    `write your result in the column named '${outputName}'`;
+
+  // Every lead becomes one object: its sent values under their headers, plus the
+  // lead id so the answer can be matched back to the lead it describes.
+  const labels = new Set<string>(["prompt", "output"]);
+  const byLeadId = new Map<string, Item>();
+
+  const leads = items.map((item) => {
+    const row: Record<string, string> = {};
+
+    for (const [columnId, value] of Object.entries(item.input ?? {})) {
+      const name = columnNames.get(columnId) ?? "Column";
+      row[name] = value ?? "";
+      labels.add(name);
+    }
+
+    row.lead_id = item.lead_id ?? item.id;
+    if (item.lead_id) byLeadId.set(item.lead_id, item);
+
+    return row;
+  });
+
+  let response: Response;
+  try {
+    response = await fetch(N8N_WEBHOOK_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({
+        prompt: campaign.prompt,
+        output: instruction,
+        leads,
+      }),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+  } catch (caught) {
+    const message =
+      caught instanceof Error ? caught.message : "The request failed.";
+
+    await supabase
+      .from("filtration_campaigns")
+      .update({
+        status: "failed",
+        last_error: `n8n could not be reached: ${message}`.slice(0, 800),
+      })
+      .eq("id", campaignId);
+
+    return NextResponse.json(
+      { error: `n8n could not be reached: ${message}`, applied: 0 },
+      { status: 502 },
+    );
+  }
+
+  const text = await response.text();
+
+  if (!response.ok) {
+    const detail = text.slice(0, 400).trim();
+    const message = `n8n answered ${response.status}${detail ? `: ${detail}` : "."}`;
+
+    await supabase
+      .from("filtration_campaigns")
+      .update({ status: "failed", last_error: message.slice(0, 800) })
+      .eq("id", campaignId);
+
+    return NextResponse.json({ error: message, applied: 0 }, { status: 502 });
+  }
+
+  let payload: unknown = null;
+  try {
+    payload = JSON.parse(text);
+  } catch {
+    payload = null;
+  }
+
+  if (!payload) {
+    const message =
+      "n8n did not answer with JSON. Set the webhook to respond with the result items.";
+    await supabase
+      .from("filtration_campaigns")
+      .update({ status: "failed", last_error: message })
+      .eq("id", campaignId);
+
+    return NextResponse.json({ error: message, applied: 0 }, { status: 502 });
+  }
+
+  const rows = normalizeRows(payload);
+  const handled = new Set<string>();
+  let applied = 0;
+
+  for (const row of rows) {
+    const leadId = rowLeadId(row);
+    let item = leadId ? byLeadId.get(leadId) : undefined;
+
+    if (!item) {
+      // A workflow that drops the id is matched by the order it returns rows in.
+      item = items.find((candidate) => !handled.has(candidate.id));
+    }
+
+    if (!item || handled.has(item.id)) continue;
+
+    const result = extractResult(row, outputName, labels);
+    if (!result) continue;
+
+    if (item.lead_id && campaign.output_column_id) {
+      const { data: lead } = await supabase
+        .from("leads")
+        .select("id, values")
+        .eq("id", item.lead_id)
+        .maybeSingle();
+
+      if (lead) {
+        const values = {
+          ...((lead.values as Record<string, string> | null) ?? {}),
+          [campaign.output_column_id]: result,
+        };
+
+        const { error: writeError } = await supabase
+          .from("leads")
+          .update({ values })
+          .eq("id", lead.id);
+
+        if (writeError) continue;
+      }
+    }
+
+    const { error: itemError } = await supabase
+      .from("filtration_items")
+      .update({ status: "done", result, model: "n8n", error: null })
+      .eq("id", item.id);
+
+    if (itemError) continue;
+
+    handled.add(item.id);
+    applied += 1;
+  }
+
+  const missing = items.filter((item) => !handled.has(item.id));
+
+  if (missing.length) {
+    await supabase
+      .from("filtration_items")
+      .update({ status: "failed", error: "n8n returned no result for this lead." })
+      .in(
+        "id",
+        missing.map((item) => item.id),
+      );
+  }
+
+  const processed = campaign.processed + applied;
+  const failed = campaign.failed + missing.length;
+  const finished = processed + failed >= campaign.total;
+
+  const status = !finished ? "running" : missing.length ? "failed" : "done";
+
+  await supabase
+    .from("filtration_campaigns")
+    .update({
+      processed,
+      failed,
+      status,
+      last_error: missing.length
+        ? `n8n returned no result for ${missing.length.toLocaleString()} lead(s).`
+        : null,
+    })
+    .eq("id", campaignId);
+
+  return NextResponse.json({
+    ok: true,
+    sent: items.length,
+    applied,
+    missing: missing.length,
+  });
+}

@@ -14,7 +14,7 @@ import {
 import Field from "@/components/_ui/field";
 import { Input } from "@/components/_ui/input";
 import { Textarea } from "@/components/_ui/textarea";
-import { createCampaign } from "@/lib/campaigns";
+import { createCampaign, fetchScopedLeads } from "@/lib/campaigns";
 import type { LeadGroup } from "@/lib/groups";
 import type { LeadColumn } from "@/lib/leads";
 import { getSupabaseBrowserClient } from "@/lib/supabase/client";
@@ -44,6 +44,10 @@ export default function CreateCampaignDialog({
   const [prompt, setPrompt] = useState("");
   const [outputColumnId, setOutputColumnId] = useState("");
   const [newColumnName, setNewColumnName] = useState("AI result");
+  const [overwrite, setOverwrite] = useState(false);
+  const [scan, setScan] = useState<{ key: string; filled: string[] } | null>(
+    null,
+  );
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(
     null,
   );
@@ -58,9 +62,55 @@ export default function CreateCampaignDialog({
     setPrompt("");
     setOutputColumnId("");
     setNewColumnName("AI result");
+    setOverwrite(false);
+    setScan(null);
     setProgress(null);
     setError(null);
   }, [open, groups, columns]);
+
+  // Which of the headers already hold values for the leads this campaign will
+  // process — an existing header with data needs the overwrite question.
+  useEffect(() => {
+    if (!open) return;
+
+    let cancelled = false;
+    const key = groupId;
+
+    fetchScopedLeads(getSupabaseBrowserClient(), key || null)
+      .then((leads) => {
+        if (cancelled) return;
+        const filled = columns
+          .filter((column) =>
+            leads.some((lead) => (lead.values?.[column.id] ?? "").trim() !== ""),
+          )
+          .map((column) => column.id);
+        setScan({ key, filled });
+      })
+      .catch(() => {
+        if (!cancelled) setScan({ key, filled: [] });
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [open, groupId, columns]);
+
+  const columnFilled =
+    Boolean(outputColumnId) &&
+    scan?.key === groupId &&
+    (scan?.filled.includes(outputColumnId) ?? false);
+
+  const outputColumnName = outputColumnId
+    ? (columns.find((column) => column.id === outputColumnId)?.name ?? "header")
+    : "";
+
+  const blocked = columnFilled && !overwrite;
+
+  function chooseOutputColumn(id: string) {
+    setOutputColumnId(id);
+    setOverwrite(false);
+    setError(null);
+  }
 
   function toggleColumn(id: string) {
     setSelected((current) =>
@@ -78,11 +128,17 @@ export default function CreateCampaignDialog({
       return;
     }
     if (!prompt.trim()) {
-      setError("Write the prompt the AI should follow for every lead.");
+      setError("Write the prompt n8n should follow for every lead.");
       return;
     }
     if (!outputColumnId && !newColumnName.trim()) {
       setError("Name the column the answers go into.");
+      return;
+    }
+    if (blocked) {
+      setError(
+        `“${outputColumnName}” already has values. Pick a new, empty header — or allow overwriting it.`,
+      );
       return;
     }
 
@@ -98,6 +154,7 @@ export default function CreateCampaignDialog({
         columnIds: selected,
         outputColumnId: outputColumnId || null,
         newOutputColumnName: outputColumnId ? null : newColumnName.trim(),
+        overwriteExisting: overwrite,
         onProgress: (done, total) => setProgress({ done, total }),
       });
 
@@ -119,8 +176,8 @@ export default function CreateCampaignDialog({
         <DialogHeader>
           <DialogTitle>New filtration campaign</DialogTitle>
           <DialogDescription>
-            Pick the leads, the headers the AI may read, and what it should do.
-            The leads are then worked through one at a time.
+            Pick the leads, the headers to send, and what n8n should do. The
+            campaign is handed to your n8n webhook as one batch.
           </DialogDescription>
         </DialogHeader>
 
@@ -207,7 +264,7 @@ export default function CreateCampaignDialog({
             <Field
               label="Prompt"
               htmlFor="campaign-prompt"
-              hint="Every lead is sent with its selected values, one at a time."
+              hint="Sent once with the batch, next to the leads and where the answers go."
             >
               <Textarea
                 id="campaign-prompt"
@@ -226,7 +283,7 @@ export default function CreateCampaignDialog({
               <div className="flex flex-col gap-2 sm:flex-row">
                 <select
                   value={outputColumnId}
-                  onChange={(event) => setOutputColumnId(event.target.value)}
+                  onChange={(event) => chooseOutputColumn(event.target.value)}
                   aria-label="Answer column"
                   className="h-9 min-w-0 flex-1 cursor-pointer rounded-lg border border-line-strong bg-white px-3 text-[13.5px] text-foreground outline-none focus-visible:border-[#86868b]"
                 >
@@ -249,9 +306,52 @@ export default function CreateCampaignDialog({
                   />
                 )}
               </div>
-              <span className="caption-style text-subtle">
-                Each answer is written into this header on the lead itself.
-              </span>
+
+              {columnFilled ? (
+                <div className="flex flex-col gap-2 rounded-lg border border-[#fde9c8] bg-[#fffbeb] px-3 py-2.5">
+                  <p className="text-[12px] leading-[1.45] text-[#a16207]">
+                    “{outputColumnName}” already has values in it. Overwrite them
+                    with the research results?
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setOverwrite(true)}
+                      aria-pressed={overwrite}
+                      className={cn(
+                        "inline-flex items-center rounded-full border px-2.5 py-1 text-[11.5px] leading-none transition-colors duration-150",
+                        overwrite
+                          ? "border-primary bg-primary text-primary-foreground"
+                          : "border-line-strong bg-white text-soft hover:text-foreground",
+                      )}
+                    >
+                      Yes, overwrite them
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setOverwrite(false)}
+                      aria-pressed={!overwrite}
+                      className={cn(
+                        "inline-flex items-center rounded-full border px-2.5 py-1 text-[11.5px] leading-none transition-colors duration-150",
+                        !overwrite
+                          ? "border-primary bg-primary text-primary-foreground"
+                          : "border-line-strong bg-white text-soft hover:text-foreground",
+                      )}
+                    >
+                      No
+                    </button>
+                  </div>
+                  {blocked && (
+                    <p className="caption-style text-subtle">
+                      Pick an empty header, or create a new one, to continue.
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <span className="caption-style text-subtle">
+                  Each answer is written into this header on the lead itself.
+                </span>
+              )}
             </div>
 
             {progress && (
@@ -284,7 +384,7 @@ export default function CreateCampaignDialog({
               type="submit"
               variant="primary"
               size="md"
-              disabled={saving}
+              disabled={saving || blocked}
               className="min-w-[132px]"
             >
               {saving ? (

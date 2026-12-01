@@ -1,12 +1,11 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { ChevronRight, Plus, Settings2, Sparkles } from "lucide-react";
+import { ChevronRight, Plus, Sparkles } from "lucide-react";
 import Button from "@/components/_ui/button";
 import Tag from "@/components/_ui/tag";
-import AiConfigDialog from "@/components/campaigns/ai-config-dialog";
 import CreateCampaignDialog from "@/components/campaigns/create-campaign-dialog";
 import {
   CAMPAIGN_STATUS_LABEL,
@@ -15,7 +14,6 @@ import {
 } from "@/lib/campaigns";
 import { formatGroupDate, type LeadGroup } from "@/lib/groups";
 import type { LeadColumn } from "@/lib/leads";
-import { getSupabaseBrowserClient } from "@/lib/supabase/client";
 
 export type CampaignSummary = {
   id: string;
@@ -50,28 +48,9 @@ export default function CampaignsPage({
   loadError,
 }: CampaignsPageProps) {
   const router = useRouter();
-  const supabase = useMemo(() => getSupabaseBrowserClient(), []);
   const campaigns = initialCampaigns;
-  const [configOpen, setConfigOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
-  const [configured, setConfigured] = useState<boolean | null>(null);
   const error = loadError;
-
-  useEffect(() => {
-    let cancelled = false;
-    void Promise.all([
-      supabase.from("ai_settings").select("api_key").maybeSingle(),
-      supabase.from("ai_models").select("id").limit(1),
-    ]).then(([settings, models]) => {
-      if (cancelled) return;
-      setConfigured(
-        Boolean(settings.data?.api_key?.trim()) && (models.data?.length ?? 0) > 0,
-      );
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [supabase]);
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden bg-background">
@@ -80,16 +59,6 @@ export default function CampaignsPage({
           Filtration campaigns
         </h1>
         <div className="flex shrink-0 items-center gap-1.5">
-          <Button
-            variant="ghost"
-            size="icon"
-            onClick={() => setConfigOpen(true)}
-            aria-label="AI settings"
-            title="AI settings"
-            className="text-soft hover:text-foreground"
-          >
-            <Settings2 className="size-4" />
-          </Button>
           <Button
             variant="secondary"
             size="md"
@@ -108,22 +77,6 @@ export default function CampaignsPage({
           </div>
         )}
 
-        {configured === false && (
-          <div className="mx-5 mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#fde9c8] bg-[#fffbeb] px-3 py-2.5 sm:mx-6">
-            <p className="text-[12px] leading-[1.45] text-[#a16207]">
-              Add your OpenRouter key and a model before running a campaign.
-            </p>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => setConfigOpen(true)}
-            >
-              <Settings2 className="size-3.5" />
-              Configure AI
-            </Button>
-          </div>
-        )}
-
         {campaigns.length === 0 ? (
           <div className="flex h-full items-center justify-center px-6 pb-16">
             <div className="flex max-w-[380px] flex-col items-center text-center">
@@ -131,12 +84,12 @@ export default function CampaignsPage({
                 <Sparkles className="size-5" />
               </span>
               <h2 className="text-[15px] leading-none font-semibold">
-                Filter your leads with AI
+                Send your leads to n8n
               </h2>
               <p className="mt-2 text-[12.5px] leading-[1.5] text-soft">
-                A campaign takes a group of leads, sends each one to the model
-                with the headers you pick, and writes the answer into a column.
-                You get a result list you can keep as a lead group.
+                A campaign takes a group of leads, sends them to your n8n webhook
+                with the headers you pick and a prompt, then writes each answer
+                into a column. You get a result list you can keep as a lead group.
               </p>
               <Button
                 variant="primary"
@@ -197,8 +150,6 @@ export default function CampaignsPage({
           </ul>
         )}
       </main>
-
-      <AiConfigDialog open={configOpen} onOpenChange={setConfigOpen} />
 
       <CreateCampaignDialog
         open={createOpen}
