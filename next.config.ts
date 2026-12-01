@@ -2,6 +2,8 @@ import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
   allowedDevOrigins: [
+    "xjyysmt7qp-3000.agent37.app",
+    "pv-1362e786a2ca-a37l-fb0a15b6-bee4-40f3-9a00-6e4764e63a6d.freebuff.site",
     "iseiui2zgj-3000.agent37.app",
     "j2mdpd5um3-3000.agent37.app",
     "pv-8ae4fdde1e9b-a37l-dc77271a-77d9-49de-8a4f-648e5cad2760.freebuff.site",

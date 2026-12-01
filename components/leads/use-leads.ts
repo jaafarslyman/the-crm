@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getSupabaseBrowserClient } from "@/lib/supabase/client";
+import { addLeadsToGroup } from "@/lib/groups";
 import { downloadCsv } from "@/lib/csv";
 import {
   cellToCsv,
@@ -89,6 +90,53 @@ async function fetchColumns(supabase: Client) {
   if (legacy.error) return { rows: [] as LeadColumn[], error: legacy.error };
   return {
     rows: ((legacy.data ?? []) as ColumnRow[]).map(toColumn),
+    error: null,
+  };
+}
+
+type LeadPage = { rows: LeadRow[]; count: number; error: string | null };
+
+/**
+ * One page of the table. Inside a group the rows come from the membership
+ * join, so paging and the total count only ever describe that group.
+ */
+async function fetchLeadPage(
+  supabase: Client,
+  groupId: string | null | undefined,
+  from: number,
+): Promise<LeadPage> {
+  const range = from + PAGE_SIZE - 1;
+
+  if (groupId) {
+    const { data, error, count } = await supabase
+      .from("leads")
+      .select("id, values, position, lead_group_members!inner(group_id)", {
+        count: "exact",
+      })
+      .eq("lead_group_members.group_id", groupId)
+      .order("position", { ascending: true })
+      .order("created_at", { ascending: true })
+      .range(from, range);
+
+    if (error) return { rows: [], count: 0, error: error.message };
+    return {
+      rows: (data ?? []) as unknown as LeadRow[],
+      count: count ?? 0,
+      error: null,
+    };
+  }
+
+  const { data, error, count } = await supabase
+    .from("leads")
+    .select("id, values, position", { count: "exact" })
+    .order("position", { ascending: true })
+    .order("created_at", { ascending: true })
+    .range(from, range);
+
+  if (error) return { rows: [], count: 0, error: error.message };
+  return {
+    rows: (data ?? []) as LeadRow[],
+    count: count ?? 0,
     error: null,
   };
 }
@@ -454,7 +502,7 @@ async function buildPendingRows({
 
 export type ImportProgress = (done: number, total: number) => void;
 
-export function useLeads() {
+export function useLeads(groupId?: string | null) {
   const supabase = useMemo(() => getSupabaseBrowserClient(), []);
   const [columns, setColumns] = useState<LeadColumn[]>([]);
   const [leads, setLeads] = useState<Lead[]>([]);
@@ -481,12 +529,7 @@ export function useLeads() {
       const from = target * PAGE_SIZE;
       const [columnResult, leadResult] = await Promise.all([
         fetchColumns(supabase),
-        supabase
-          .from("leads")
-          .select("id, values, position", { count: "exact" })
-          .order("position", { ascending: true })
-          .order("created_at", { ascending: true })
-          .range(from, from + PAGE_SIZE - 1),
+        fetchLeadPage(supabase, groupId, from),
       ]);
 
       if (request !== requestRef.current) return;
@@ -494,16 +537,16 @@ export function useLeads() {
       if (columnResult.error || leadResult.error) {
         setError(
           columnResult.error?.message ??
-            leadResult.error?.message ??
+            leadResult.error ??
             "Could not load your leads.",
         );
         setLoading(false);
         return;
       }
 
-      const count = leadResult.count ?? 0;
+      const count = leadResult.count;
       const nextColumns = columnResult.rows;
-      const rows = ((leadResult.data ?? []) as LeadRow[]).map((row) => {
+      const rows = leadResult.rows.map((row) => {
         const lead = toLead(row);
         // Older imports could store a cell under the header name instead of
         // the column id; those values would otherwise render as a dash.
@@ -526,7 +569,7 @@ export function useLeads() {
       setTotal(count);
       setLoading(false);
     },
-    [supabase],
+    [supabase, groupId],
   );
 
   useEffect(() => {
@@ -721,10 +764,14 @@ export function useLeads() {
         .single();
 
       if (insertError) throw new Error(insertError.message);
+
+      const created = toLead(data as LeadRow);
+      if (groupId) await addLeadsToGroup(supabase, groupId, [created.id]);
+
       await goToFirstPage();
-      return toLead(data as LeadRow);
+      return created;
     },
-    [goToFirstPage, supabase],
+    [goToFirstPage, groupId, supabase],
   );
 
   const updateLead = useCallback(
@@ -816,18 +863,30 @@ export function useLeads() {
 
       if (target === "all") {
         // Read a batch of ids, delete it, repeat — one giant DELETE would hit
-        // the statement timeout on a very large table.
+        // the statement timeout on a very large table. Inside a group only the
+        // leads of that group are read.
         for (;;) {
-          const { data, error: listError } = await supabase
-            .from("leads")
-            .select("id")
-            .order("position", { ascending: true })
-            .order("created_at", { ascending: true })
-            .limit(DELETE_BATCH);
+          const { data, error: listError } = groupId
+            ? await supabase
+                .from("lead_group_members")
+                .select("lead_id")
+                .eq("group_id", groupId)
+                .limit(DELETE_BATCH)
+            : await supabase
+                .from("leads")
+                .select("id")
+                .order("position", { ascending: true })
+                .order("created_at", { ascending: true })
+                .limit(DELETE_BATCH);
 
           if (listError) throw new Error(listError.message);
 
-          const ids = ((data ?? []) as { id: string }[]).map((row) => row.id);
+          const ids = (data ?? [])
+            .map((row) => {
+              const cells = row as { id?: string; lead_id?: string };
+              return cells.id ?? cells.lead_id;
+            })
+            .filter((id): id is string => Boolean(id));
           if (!ids.length) break;
 
           await deleteLeadRows(supabase, ids);
@@ -854,7 +913,7 @@ export function useLeads() {
       void loadPage(pageRef.current);
       return deleted;
     },
-    [loadPage, supabase],
+    [groupId, loadPage, supabase],
   );
 
   const importLeads = useCallback(
@@ -959,12 +1018,14 @@ export function useLeads() {
       let inserted = 0;
       let start = 0;
       let chunkSize = IMPORT_CHUNK;
+      const savedIds: string[] = [];
 
       while (start < pending.length) {
         const chunk = pending.slice(start, start + chunkSize);
 
         try {
           await insertLeadChunk(supabase, chunk);
+          chunk.forEach((row) => savedIds.push(row.id));
         } catch (caught) {
           // A big body is the usual reason a connection is dropped, so retry
           // the same rows in smaller requests before giving up.
@@ -988,10 +1049,14 @@ export function useLeads() {
         onProgress?.(inserted, pending.length);
       }
 
+      if (groupId && savedIds.length) {
+        await addLeadsToGroup(supabase, groupId, savedIds);
+      }
+
       await goToFirstPage();
       return inserted;
     },
-    [goToFirstPage, supabase],
+    [goToFirstPage, groupId, supabase],
   );
 
   const reorderLeads = useCallback(
@@ -1045,16 +1110,10 @@ export function useLeads() {
 
       let from = 0;
       for (;;) {
-        const { data, error: pageError } = await supabase
-          .from("leads")
-          .select("id, values, position")
-          .order("position", { ascending: true })
-          .order("created_at", { ascending: true })
-          .range(from, from + PAGE_SIZE - 1);
+        const pageResult = await fetchLeadPage(supabase, groupId, from);
+        if (pageResult.error) throw new Error(pageResult.error);
 
-        if (pageError) throw new Error(pageError.message);
-
-        const batch = (data ?? []) as LeadRow[];
+        const batch = pageResult.rows;
         batch.forEach((row) => {
           rows.push(
             current.map((column) => cellToCsv(column, row.values?.[column.id])),
@@ -1077,7 +1136,7 @@ export function useLeads() {
     } finally {
       setExporting(null);
     }
-  }, [supabase, total]);
+  }, [supabase, total, groupId]);
 
   return {
     columns,

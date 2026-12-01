@@ -1,7 +1,7 @@
 "use client";
 
-import { useState } from "react";
-import { useRouter } from "next/navigation";
+import { useState, type ReactNode } from "react";
+import Link from "next/link";
 import {
   ChevronDown,
   ChevronLeft,
@@ -9,7 +9,6 @@ import {
   Download,
   ListChecks,
   Loader2,
-  LogOut,
   Plus,
   Sheet,
   Trash2,
@@ -24,6 +23,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/_ui/dropdown-menu";
 import AddLeadsMenu from "@/components/leads/add-leads-menu";
+import AddToGroupDialog from "@/components/leads/add-to-group-dialog";
 import BulkLeadsDialog from "@/components/leads/bulk-leads-dialog";
 import ConfirmDialog from "@/components/leads/confirm-dialog";
 import HeaderDialog from "@/components/leads/header-dialog";
@@ -36,14 +36,28 @@ import {
   type Lead,
   type LeadColumn,
 } from "@/lib/leads";
+import { removeLeadsFromGroup, type LeadGroup } from "@/lib/groups";
 import { getSupabaseBrowserClient } from "@/lib/supabase/client";
 
 type LeadsWorkspaceProps = {
-  email: string;
+  /** When set, the table shows only the leads of this group. */
+  groupId?: string | null;
+  groupName?: string;
+  /** Buttons shown at the right of the page header. */
+  headerSlot?: ReactNode;
+  /** Known groups, so selected leads can be added to one. */
+  groups?: LeadGroup[];
+  /** Called after a group was created or changed from here. */
+  onGroupsChanged?: () => void;
 };
 
-export default function LeadsWorkspace({ email }: LeadsWorkspaceProps) {
-  const router = useRouter();
+export default function LeadsWorkspace({
+  groupId,
+  groupName,
+  headerSlot,
+  groups,
+  onGroupsChanged,
+}: LeadsWorkspaceProps) {
   const {
     columns,
     leads,
@@ -69,7 +83,8 @@ export default function LeadsWorkspace({ email }: LeadsWorkspaceProps) {
     deleteLead,
     reorderLeads,
     exportCsv,
-  } = useLeads();
+    reload,
+  } = useLeads(groupId);
 
   const [headerDialog, setHeaderDialog] = useState<{
     column: LeadColumn | null;
@@ -88,6 +103,9 @@ export default function LeadsWorkspace({ email }: LeadsWorkspaceProps) {
     new Set(),
   );
   const [bulkDelete, setBulkDelete] = useState<"rows" | "headers" | null>(null);
+  const [addingToGroup, setAddingToGroup] = useState(false);
+  const [groupTargetIds, setGroupTargetIds] = useState<string[]>([]);
+  const [groupBusy, setGroupBusy] = useState(false);
 
   const pageCount = Math.max(1, Math.ceil(total / pageSize));
   const firstRow = total === 0 ? 0 : page * pageSize + 1;
@@ -139,36 +157,83 @@ export default function LeadsWorkspace({ email }: LeadsWorkspaceProps) {
     });
   }
 
-  async function handleSignOut() {
+  /** Every lead of the table, page by page, for “select all” actions. */
+  async function everyLeadId() {
+    const supabase = getSupabaseBrowserClient();
+    const ids: string[] = [];
+
+    for (let from = 0; ; from += 1000) {
+      const { data, error } = await supabase
+        .from("leads")
+        .select("id")
+        .order("position", { ascending: true })
+        .order("created_at", { ascending: true })
+        .range(from, from + 999);
+
+      if (error) throw new Error(error.message);
+      const batch = (data ?? []) as { id: string }[];
+      batch.forEach((row) => ids.push(row.id));
+      if (batch.length < 1000) break;
+    }
+
+    return ids;
+  }
+
+  async function openAddToGroup() {
+    setGroupBusy(true);
     try {
-      await getSupabaseBrowserClient().auth.signOut();
+      setGroupTargetIds(allLeadsSelected ? await everyLeadId() : [...selectedLeadIds]);
+      setAddingToGroup(true);
+    } catch (caught) {
+      console.error(caught);
     } finally {
-      router.replace("/login");
-      router.refresh();
+      setGroupBusy(false);
+    }
+  }
+
+  async function removeSelectedFromGroup() {
+    if (!groupId) return;
+    setGroupBusy(true);
+    try {
+      // Removing a lead that is not in the group is a no-op, so the full id
+      // list covers “select all” without a second query shape.
+      const ids = allLeadsSelected ? await everyLeadId() : [...selectedLeadIds];
+      if (!ids.length) return;
+      await removeLeadsFromGroup(getSupabaseBrowserClient(), groupId, ids);
+      clearSelection();
+      reload();
+    } catch (caught) {
+      // The table keeps its own error banner for database failures.
+      console.error(caught);
+    } finally {
+      setGroupBusy(false);
     }
   }
 
   return (
-    <div className="flex h-dvh flex-col overflow-hidden bg-background">
-      <header className="flex h-14 shrink-0 items-center justify-between border-b border-border px-5 sm:px-6">
-        <h1 className="text-[15px] leading-none font-semibold tracking-[-0.01em]">
-          Leads
-        </h1>
-        <div className="flex items-center gap-2">
-          <span className="hidden max-w-[220px] truncate text-[12px] text-subtle sm:block">
-            {email}
-          </span>
-          <Button
-            variant="ghost"
-            size="icon"
-            onClick={() => void handleSignOut()}
-            aria-label="Sign out"
-            title="Sign out"
-            className="text-faint hover:text-foreground"
-          >
-            <LogOut className="size-4" />
-          </Button>
+    <div className="flex h-full min-h-0 flex-col overflow-hidden bg-background">
+      <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border px-5 sm:px-6">
+        <div className="flex min-w-0 items-center gap-1.5">
+          {groupName ? (
+            <>
+              <Link
+                href="/leads"
+                aria-label="Back to all groups"
+                className="flex size-7 items-center justify-center rounded-lg text-subtle transition-colors duration-150 hover:bg-black/5 hover:text-foreground"
+              >
+                <ChevronLeft className="size-4" />
+              </Link>
+              <h1 className="truncate text-[15px] leading-none font-semibold tracking-[-0.01em]">
+                {groupName}
+              </h1>
+            </>
+          ) : (
+            <h1 className="truncate text-[15px] leading-none font-semibold tracking-[-0.01em]">
+              Leads
+            </h1>
+          )}
         </div>
+        <div className="flex shrink-0 items-center gap-2">{headerSlot}</div>
       </header>
 
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 px-5 py-3.5 sm:px-6">
@@ -280,6 +345,36 @@ export default function LeadsWorkspace({ email }: LeadsWorkspaceProps) {
               .join(" · ")}
           </span>
           <div className="ml-auto flex items-center gap-1.5">
+            {selectedRowCount > 0 && !groupId && groups && (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => void openAddToGroup()}
+                disabled={groupBusy}
+              >
+                {groupBusy ? (
+                  <Loader2 className="size-3.5 animate-spin" />
+                ) : (
+                  <Plus className="size-3.5" />
+                )}
+                Add to group
+              </Button>
+            )}
+            {selectedRowCount > 0 && groupId && (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => void removeSelectedFromGroup()}
+                disabled={groupBusy}
+              >
+                {groupBusy ? (
+                  <Loader2 className="size-3.5 animate-spin" />
+                ) : (
+                  <X className="size-3.5" />
+                )}
+                Remove from group
+              </Button>
+            )}
             {selectedRowCount > 0 && (
               <Button
                 variant="destructive"
@@ -505,6 +600,18 @@ export default function LeadsWorkspace({ email }: LeadsWorkspaceProps) {
           if (!columnToDelete) return;
           await deleteColumn(columnToDelete.id);
           setColumnToDelete(null);
+        }}
+      />
+
+      <AddToGroupDialog
+        open={addingToGroup}
+        onOpenChange={setAddingToGroup}
+        groups={groups ?? []}
+        leadIds={groupTargetIds}
+        onDone={() => {
+          clearSelection();
+          reload();
+          onGroupsChanged?.();
         }}
       />
 
