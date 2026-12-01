@@ -249,6 +249,11 @@ export async function POST(request: Request) {
     );
   }
 
+  console.log(
+    "[dispatch] n8n raw response (first 2000 chars):",
+    text.slice(0, 2000),
+  );
+
   let payload: unknown = null;
   try {
     payload = JSON.parse(text);
@@ -286,6 +291,7 @@ export async function POST(request: Request) {
   }
 
   const rows = normalizeRows(payload);
+  console.log("[dispatch] normalized rows:", rows.length, JSON.stringify(rows).slice(0, 2000));
   const handled = new Set<string>();
   let applied = 0;
 
@@ -336,26 +342,20 @@ export async function POST(request: Request) {
     applied += 1;
   }
 
+  // Leads n8n did not answer for in this response are left pending (still
+  // "waiting") instead of being marked failed: n8n may still be working and
+  // send their results afterwards, and a follow-up dispatch retries them.
   const missing = items.filter((item) => !handled.has(item.id));
 
-  if (missing.length) {
-    await supabase
-      .from("filtration_items")
-      .update({
-        status: "failed",
-        error: "n8n returned no result for this lead.",
-      })
-      .in(
-        "id",
-        missing.map((item) => item.id),
-      );
-  }
-
   const processed = campaign.processed + applied;
-  const failed = campaign.failed + missing.length;
-  const finished = processed + failed >= campaign.total;
+  const failed = campaign.failed;
+  const finished = processed + failed >= campaign.total && missing.length === 0;
 
-  const status = !finished ? "running" : missing.length ? "failed" : "done";
+  const status = !finished
+    ? "running"
+    : failed > 0
+      ? "failed"
+      : "done";
 
   if (campaign.status !== "paused") {
     await supabase
@@ -365,7 +365,7 @@ export async function POST(request: Request) {
         failed,
         status,
         last_error: missing.length
-          ? `n8n returned no result for ${missing.length.toLocaleString()} lead(s).`
+          ? `${missing.length.toLocaleString()} lead(s) are still waiting for results from n8n.`
           : null,
       })
       .eq("id", campaignId);

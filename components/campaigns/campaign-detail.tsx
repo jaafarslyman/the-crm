@@ -154,6 +154,14 @@ export default function CampaignDetail({
     return () => clearTimeout(timer);
   }, [initialCampaign.status, runLoop]);
 
+  // While a batch is in flight, poll the items so results that land (from n8n
+  // or a follow-up) show up without a manual refresh.
+  useEffect(() => {
+    if (!running) return;
+    const timer = setInterval(() => void reload(), 2500);
+    return () => clearInterval(timer);
+  }, [running, reload]);
+
   async function setStatus(status: Campaign["status"]) {
     setBusy(true);
     try {

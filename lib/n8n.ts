@@ -15,20 +15,43 @@ function isRow(value: unknown): value is Row {
 }
 
 /**
+ * n8n wraps each item it returns in a `{ json: {...} }` envelope (and sometimes
+ * adds `pairedItem`). Flatten that envelope so lead_id / result live at the top
+ * level, where the rest of the code expects them.
+ */
+function flatten(row: Row): Row {
+  if (isRow(row.json)) {
+    return { ...(row.json as Row), ...row };
+  }
+  return row;
+}
+
+/**
  * n8n answers with one item per lead, but the shape depends on the workflow's
- * last node: a bare array, a single object, or an array wrapped in a key.
+ * last node: a bare array, a single object, an array wrapped in a key, or
+ * n8n's `{ json: {...} }` item envelope.
  */
 export function normalizeRows(payload: unknown): Row[] {
-  if (Array.isArray(payload)) return payload.filter(isRow);
-  if (!isRow(payload)) return [];
+  let rows: Row[] = [];
 
-  for (const key of ["leads", "data", "results", "items", "rows", "output"]) {
-    const value = payload[key];
-    if (Array.isArray(value)) return value.filter(isRow);
-    if (isRow(value)) return [value];
+  if (Array.isArray(payload)) {
+    rows = payload.filter(isRow);
+  } else if (isRow(payload)) {
+    for (const key of ["leads", "data", "results", "items", "rows", "output"]) {
+      const value = payload[key];
+      if (Array.isArray(value)) {
+        rows = value.filter(isRow);
+        break;
+      }
+      if (isRow(value)) {
+        rows = [value];
+        break;
+      }
+    }
+    if (!rows.length) rows = [payload];
   }
 
-  return [payload];
+  return rows.map(flatten);
 }
 
 function asText(value: unknown) {
@@ -46,36 +69,53 @@ export function extractResult(
   outputName: string,
   sentLabels: Set<string>,
 ): string | null {
+  const flat = flatten(row);
   const preferred = [outputName, "result", "answer", "output", "value", "text"];
 
   for (const key of preferred) {
     if (!key) continue;
-    const direct = asText(row[key]);
+    const direct = asText(flat[key]);
     if (direct) return direct;
 
-    const match = Object.keys(row).find(
+    const match = Object.keys(flat).find(
       (candidate) => candidate.toLowerCase() === key.toLowerCase(),
     );
     if (match) {
-      const found = asText(row[match]);
+      const found = asText(flat[match]);
       if (found) return found;
     }
   }
 
-  const extra = Object.entries(row).filter(
+  const extra = Object.entries(flat).filter(
     ([key]) =>
       !sentLabels.has(key) &&
       !/^(lead|row)?_?id$/i.test(key) &&
-      key.toLowerCase() !== "id",
+      key.toLowerCase() !== "id" &&
+      key.toLowerCase() !== "json" &&
+      key.toLowerCase() !== "paireditem",
   );
 
   if (extra.length === 1) return asText(extra[0][1]);
+
+  // Fall back to the first plausible text field that is not a sent label or id.
+  for (const [key, value] of extra) {
+    const text = asText(value);
+    if (text) return text;
+  }
 
   return null;
 }
 
 /** The identifier the app sends so an answer can be mapped back to its lead. */
 export function rowLeadId(row: Row): string {
-  const value = row.lead_id ?? row.leadId ?? row.leadID ?? row.leadIdString;
-  return typeof value === "string" ? value.trim() : "";
+  const flat = flatten(row as Row);
+  const value =
+    flat.lead_id ??
+    flat.leadId ??
+    flat.leadID ??
+    flat.lead_id_string ??
+    flat.id;
+  if (typeof value === "string") return value.trim();
+  if (typeof value === "number") return String(value);
+  return "";
 }
