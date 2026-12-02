@@ -10,9 +10,16 @@ import {
 
 export const dynamic = "force-dynamic";
 
-/** Whole batches are worth waiting for; slower than this is a stalled workflow. */
-const TIMEOUT_MS = 120_000;
+/**
+ * A workflow that walks the leads one at a time (AI agent per lead) can take
+ * minutes. Cutting the response off early loses the answers that were still on
+ * their way, so wait far longer than a single AI call.
+ */
+const TIMEOUT_MS = 600_000;
 const PAGE = 500;
+
+/** n8n test webhooks are single-use: they unregister after the first request. */
+const isTestWebhook = N8N_WEBHOOK_URL.includes("/webhook-test/");
 
 type Campaign = {
   id: string;
@@ -243,6 +250,41 @@ export async function POST(request: Request) {
       detail ? `: ${detail}` : "."
     }`;
 
+    // A missing webhook is not a workflow failure: the n8n test webhook is
+    // unregistered as soon as the first request reaches it, so asking again
+    // (or re-running before arming it) answers 404. The leads were never
+    // answered, so keep them waiting instead of writing the 404 onto each one.
+    if (response.status === 404 || response.status === 410) {
+      const hint = isTestWebhook
+        ? "The n8n test webhook only accepts one call: click “Execute workflow” in n8n again, then press Resume."
+        : "The n8n webhook is not available. Activate the workflow in n8n, then press Resume.";
+      const text = `${message} ${hint}`.slice(0, 800);
+
+      await supabase
+        .from("filtration_items")
+        .update({ status: "pending", error: text })
+        .in(
+          "id",
+          items.map((item) => item.id),
+        );
+
+      if (campaign.status !== "paused") {
+        await supabase
+          .from("filtration_campaigns")
+          .update({ status: "paused", last_error: text })
+          .eq("id", campaignId);
+      }
+
+      return NextResponse.json({
+        ok: false,
+        error: text,
+        applied: 0,
+        missing: items.length,
+        done: false,
+        retryable: false,
+      });
+    }
+
     await supabase
       .from("filtration_items")
       .update({ status: "failed", error: message.slice(0, 800) })
@@ -392,32 +434,40 @@ export async function POST(request: Request) {
   }
 
   if (!sawContent || (documents === 0 && applied === 0)) {
-    const message =
-      "n8n did not answer with results yet. The leads stay waiting — press Resume to send them again.";
+    const message = isTestWebhook
+      ? "n8n answered without any results. The test webhook accepts one call, so arm “Execute workflow” in n8n again, then press Resume."
+      : "n8n did not answer with results. The leads stay waiting — press Resume to send them again.";
 
-    await supabase
-      .from("filtration_items")
-      .update({ status: "pending", error: message })
-      .in(
-        "id",
-        items.filter((item) => !handled.has(item.id)).map((item) => item.id),
-      );
+    const waiting = items.filter((item) => !handled.has(item.id));
+    if (waiting.length) {
+      await supabase
+        .from("filtration_items")
+        .update({ status: "pending", error: message })
+        .in(
+          "id",
+          waiting.map((item) => item.id),
+        );
+    }
 
     if (campaign.status !== "paused") {
       await supabase
         .from("filtration_campaigns")
         .update({
-          status: "running",
+          status: "paused",
           processed: campaign.processed + applied,
           last_error: message,
         })
         .eq("id", campaignId);
     }
 
-    return NextResponse.json(
-      { ok: false, applied, missing: items.length - applied, done: false },
-      { status: 502 },
-    );
+    return NextResponse.json({
+      ok: false,
+      error: message,
+      applied,
+      missing: waiting.length,
+      done: false,
+      retryable: false,
+    });
   }
 
   // Leads n8n did not answer for in this response are left pending (still
@@ -431,11 +481,24 @@ export async function POST(request: Request) {
   const failed = campaign.failed;
   const finished = processed + failed >= campaign.total && missing.length === 0;
 
+  // Only a webhook that can be called again may be asked for the leads that
+  // are still waiting. A test webhook is gone after the first call, so the
+  // campaign pauses with a message instead of hammering a dead URL.
+  const retryable = !isTestWebhook && !finished;
+
   const status = !finished
-    ? "running"
+    ? retryable
+      ? "running"
+      : "paused"
     : failed > 0
       ? "failed"
       : "done";
+
+  const waitingMessage = missing.length
+    ? isTestWebhook
+      ? `${missing.length.toLocaleString()} lead(s) are still waiting: n8n sent ${applied.toLocaleString()} result(s) and closed the response. A test webhook accepts one call, so the workflow must stream every lead (Respond to Webhook → Enable Streaming, Webhook → Response mode: Streaming) or respond once with all results.`
+      : `${missing.length.toLocaleString()} lead(s) are still waiting for results from n8n.`
+    : null;
 
   if (campaign.status !== "paused") {
     await supabase
@@ -444,9 +507,7 @@ export async function POST(request: Request) {
         processed,
         failed,
         status,
-        last_error: missing.length
-          ? `${missing.length.toLocaleString()} lead(s) are still waiting for results from n8n.`
-          : null,
+        last_error: waitingMessage,
       })
       .eq("id", campaignId);
   } else {
@@ -462,5 +523,7 @@ export async function POST(request: Request) {
     applied,
     missing: missing.length,
     done: finished,
+    retryable,
+    error: waitingMessage ?? undefined,
   });
 }

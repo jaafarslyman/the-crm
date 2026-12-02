@@ -41,6 +41,42 @@ const LEAD_ARRAY_KEYS = [
   "response",
 ];
 
+/** Keys an n8n stream frame can carry; anything else means it is a lead row. */
+const FRAME_KEYS = new Set([
+  "type",
+  "content",
+  "data",
+  "message",
+  "metadata",
+  "error",
+]);
+
+/**
+ * The frame type of an n8n structured-stream chunk (`begin`, `item`, `end`,
+ * `error`, ...), or null when the object is a real lead result. AI token
+ * chunks stream strings, so their content is ignored by the collector.
+ */
+const FRAME_TYPES = new Set([
+  "begin",
+  "item",
+  "chunk",
+  "end",
+  "error",
+  "log",
+  "node",
+  "tool",
+]);
+
+function streamFrameType(row: Row): string | null {
+  if (typeof row.type !== "string") return null;
+  const type = row.type.toLowerCase();
+  if (!FRAME_TYPES.has(type)) return null;
+  const keys = Object.keys(row).filter((key) => row[key] !== undefined);
+  if (!keys.length) return null;
+  if (!keys.every((key) => FRAME_KEYS.has(key))) return null;
+  return type;
+}
+
 function looksLikeLeadArray(value: unknown): value is Row[] {
   return (
     Array.isArray(value) &&
@@ -72,6 +108,19 @@ export function normalizeRows(payload: unknown): Row[] {
     const flat = flatten(value);
     const keys = Object.keys(flat);
     if (!keys.length) return;
+
+    // n8n's streaming responses are frames, not leads:
+    // {"type":"begin","metadata":{...}}, {"type":"item","content":{...}},
+    // {"type":"end",...}. Unwrap an item's content and ignore the rest so a
+    // frame is never mistaken for a lead's answer.
+    const frame = streamFrameType(flat);
+    if (frame) {
+      if (frame === "item" || frame === "chunk") {
+        const content = flat.content ?? flat.data;
+        if (content != null) collect(content, depth + 1);
+      }
+      return;
+    }
 
     // Does this row merely wrap the real list of leads?
     for (const key of LEAD_ARRAY_KEYS) {

@@ -115,11 +115,11 @@ export default function CampaignDetail({
 
     try {
       // The whole batch of pending leads is handed to n8n in one request. n8n
-      // may answer with every lead at once or with one lead at a time (and
-      // possibly keep answering while the request is open). The server route
-      // writes each answer into its lead as it arrives; when some leads are
-      // still waiting, the app asks again for just those, so a workflow that
-      // answers one lead per call still ends with every lead filled in.
+      // answers with every lead at once, or one lead at a time on the same open
+      // response. The server route writes each answer into its lead as it
+      // arrives. A test webhook only accepts one call, so the app asks again
+      // only when n8n says the webhook can be called again; otherwise the
+      // leads that did not arrive stay waiting and the campaign pauses.
       for (let round = 0; round < MAX_ROUNDS; round += 1) {
         const response = await fetch("/api/campaigns/dispatch", {
           method: "POST",
@@ -128,7 +128,13 @@ export default function CampaignDetail({
         });
 
         const payload = (await response.json().catch(() => null)) as
-          | { applied?: number; missing?: number; done?: boolean; error?: string }
+          | {
+              applied?: number;
+              missing?: number;
+              done?: boolean;
+              retryable?: boolean;
+              error?: string;
+            }
           | null;
 
         if (!response.ok) {
@@ -136,15 +142,21 @@ export default function CampaignDetail({
           return;
         }
 
+        // Partial answers carry an explanation (e.g. the test webhook closed
+        // after the first lead).
+        if (payload?.error) setError(payload.error);
+
         // Every lead has its result now.
         if (payload?.done || !payload?.missing) return;
 
-        // n8n has not answered yet: leave the leads waiting instead of
-        // failing them, and let the user press Resume to ask again.
-        if (!payload?.applied) {
-          setError(
-            `${payload.missing.toLocaleString()} lead(s) are still waiting for results from n8n — press Resume to send them again.`,
-          );
+        // Ask again only when the webhook can take another call and this round
+        // moved things forward. Otherwise the waiting leads stay pending.
+        if (!payload?.retryable || !payload?.applied) {
+          if (!payload?.error) {
+            setError(
+              `${payload.missing.toLocaleString()} lead(s) are still waiting for results from n8n — press Resume to send them again.`,
+            );
+          }
           return;
         }
 
